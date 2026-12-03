@@ -1,0 +1,460 @@
+"""God console, fog-of-war view, token rotation, interventions, bookmarks, fork & KeyVault routes.
+
+All endpoints enforce `127.0.0.1` loopback origin + valid `god_token` via `require_god`.
+"""
+
+from __future__ import annotations
+
+import secrets
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
+
+from server.api.deps import (
+    AppContext,
+    format_seat_prompt_bundle,
+    require_god,
+    resolve_request_base_url,
+)
+from server.core.models import (
+    ActionInput,
+    AdapterType,
+    Bookmark,
+    GodControlCommand,
+    GodInterventionRequest,
+    utc_now,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["god"])
+
+
+class ReasonBody(BaseModel):
+    reason: str = ""
+
+
+class SkipSeatBody(BaseModel):
+    fallback_mode: Literal["plugin_default", "custom_action"] = "plugin_default"
+    custom_action: ActionInput | None = None
+
+
+class OverrideActionBody(BaseModel):
+    action_type: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    inner_thought: str = ""
+
+
+class AdjustTimeoutBody(BaseModel):
+    timeout_sec: int = Field(ge=0)
+
+
+class HandoffSeatBody(BaseModel):
+    adapter_type: AdapterType
+    adapter_config: dict[str, Any] = Field(default_factory=dict)
+    display_name: str | None = None
+    model_label: str | None = None
+
+
+class CreateBookmarkBody(BaseModel):
+    event_seq: int = Field(ge=0)
+    turn_seq: int | None = None
+    tag: str
+    note: str = ""
+
+
+class ForkMatchBody(BaseModel):
+    from_turn_seq: int | None = None
+    from_event_seq: int | None = None
+    seed: int | None = None
+    title: str | None = None
+    seat_overrides: dict[str, dict[str, Any]] | None = None
+
+
+class StoreKeyBody(BaseModel):
+    key_ref: str | None = None
+    key_name: str | None = None
+    api_key: str
+    persist_env_local: bool = False
+
+
+# ------------------------------------------------------------------
+# Runtime BYOK KeyVault (never persisted to SQLite/JSONL)
+# ------------------------------------------------------------------
+
+
+@router.post("/god/keys")
+async def store_api_key(
+    body: StoreKeyBody,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    raw_name = (body.key_name or body.key_ref or "default").strip()
+    if raw_name.startswith(("vault:", "env:")):
+        raw_name = raw_name.split(":", 1)[1]
+    masked = ctx.key_vault.set_key(
+        raw_name,
+        body.api_key.strip(),
+        persist_env_local=body.persist_env_local,
+    )
+    return {"key_ref": f"vault:{raw_name}", "name": raw_name, "masked": masked}
+
+
+@router.get("/god/keys")
+async def list_api_keys(ctx: AppContext = Depends(require_god)) -> dict[str, Any]:
+    raw_list = ctx.key_vault.list_configured_refs()
+    normalized = [
+        {
+            "key_ref": item.get("ref") or item.get("key_ref") or f"vault:{item.get('name', '')}",
+            "name": item.get("name", ""),
+            "masked": item.get("preview") or item.get("masked") or "****",
+            "source": item.get("source", "memory"),
+        }
+        for item in raw_list
+    ]
+    return {"keys": normalized}
+
+
+@router.delete("/god/keys/{key_name}")
+async def delete_api_key(
+    key_name: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    deleted = ctx.key_vault.delete_key(key_name)
+    return {"deleted": deleted, "key_name": key_name}
+
+
+# ------------------------------------------------------------------
+# Per-Match God Controls
+# ------------------------------------------------------------------
+
+
+@router.post("/matches/{match_id}/god/start")
+async def god_start_match(
+    match_id: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    await actor.start_match()
+    return {"match": actor.build_match_summary_locked()}
+
+
+@router.post("/matches/{match_id}/god/pause")
+async def god_pause_match(
+    match_id: str,
+    body: ReasonBody | None = None,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    reason = body.reason if body and body.reason else "Paused by God"
+    await actor.pause(reason=reason)
+    return {"match": actor.build_match_summary_locked()}
+
+
+@router.post("/matches/{match_id}/god/resume")
+async def god_resume_match(
+    match_id: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    await actor.resume()
+    return {"match": actor.build_match_summary_locked()}
+
+
+@router.post("/matches/{match_id}/god/abort")
+async def god_abort_match(
+    match_id: str,
+    body: ReasonBody | None = None,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    reason = body.reason if body and body.reason else "Aborted by God"
+    await actor.abort(reason=reason)
+    return {"match": actor.build_match_summary_locked()}
+
+
+@router.post("/matches/{match_id}/god/timeout")
+async def god_adjust_timeout(
+    match_id: str,
+    body: AdjustTimeoutBody,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    await actor.adjust_timeout(body.timeout_sec)
+    return {"match": actor.build_match_summary_locked()}
+
+
+@router.get("/matches/{match_id}/god/views/{seat_id}")
+async def god_get_seat_fog_view(
+    match_id: str,
+    seat_id: str,
+    event_seq: int | None = Query(default=None, ge=0),
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    """Lossless God fog-of-war view for any seat (both live and historical replay)."""
+    if event_seq is not None:
+        state_snap = await ctx.replay_engine.get_state_at_event(
+            match_id,
+            event_seq=event_seq,
+            viewer=seat_id,
+        )
+        return {
+            "match_id": match_id,
+            "seat_id": seat_id,
+            "event_seq": event_seq,
+            "view": state_snap["view"],
+        }
+    actor = await ctx.match_manager.get_actor(match_id)
+    view = await actor.get_god_fog_view(seat_id)
+    return {
+        "match_id": match_id,
+        "seat_id": seat_id,
+        "view": view.model_dump(mode="json"),
+    }
+
+
+@router.post("/matches/{match_id}/god/seats/{seat_id}/rotate-token")
+async def god_rotate_seat_token(
+    match_id: str,
+    seat_id: str,
+    request: Request,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    base_url = resolve_request_base_url(request, ctx.settings)
+    await actor.rotate_seat_token(seat_id, base_url=base_url)
+    bundle = format_seat_prompt_bundle(actor, seat_id, base_url=base_url)
+    return {
+        "match_id": match_id,
+        "seat_id": seat_id,
+        "seat_token": bundle["seat_token"],
+        "prompts": bundle,
+    }
+
+
+@router.post("/matches/{match_id}/god/seats/{seat_id}/skip")
+async def god_skip_seat(
+    match_id: str,
+    seat_id: str,
+    body: SkipSeatBody | None = None,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    custom = (
+        body.custom_action
+        if body and body.fallback_mode == "custom_action" and body.custom_action is not None
+        else None
+    )
+    res = await actor.force_skip_seat(seat_id, custom_action=custom)
+    return {"skipped": True, "seat_id": seat_id, "result": _safe_step_result(res)}
+
+
+@router.post("/matches/{match_id}/god/seats/{seat_id}/override")
+async def god_override_seat(
+    match_id: str,
+    seat_id: str,
+    body: OverrideActionBody,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    res = await actor.force_skip_seat(
+        seat_id,
+        custom_action=ActionInput(action_type=body.action_type, payload=body.payload),
+    )
+    return {"overridden": True, "seat_id": seat_id, "result": _safe_step_result(res)}
+
+
+@router.post("/matches/{match_id}/god/seats/{seat_id}/nudge")
+async def god_nudge_seat(
+    match_id: str,
+    seat_id: str,
+    request: Request,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    base_url = resolve_request_base_url(request, ctx.settings)
+    res = await actor.nudge_seat(seat_id, base_url=base_url)
+    res.setdefault("nudge_command", res.get("nudge_command_ps", ""))
+    return res
+
+
+@router.post("/matches/{match_id}/god/seats/{seat_id}/handoff")
+@router.post("/matches/{match_id}/god/seats/{seat_id}/swap-adapter")
+async def god_handoff_seat(
+    match_id: str,
+    seat_id: str,
+    body: HandoffSeatBody,
+    request: Request,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    base_url = resolve_request_base_url(request, ctx.settings)
+    cfg = dict(body.adapter_config)
+    inline_key = cfg.pop("inline_api_key", None) or cfg.pop("api_key", None)
+    if isinstance(inline_key, str) and inline_key.strip():
+        key_name = cfg.get("api_key_ref") or f"{seat_id}_inline"
+        if isinstance(key_name, str) and key_name.startswith(("vault:", "env:")):
+            key_name = key_name.split(":", 1)[1]
+        ctx.key_vault.set_key(str(key_name), inline_key.strip())
+        cfg["api_key_ref"] = f"vault:{key_name}"
+
+    res = await actor.swap_seat_adapter(
+        seat_id,
+        new_adapter_type=body.adapter_type,
+        new_config=cfg,
+        display_name=body.display_name,
+        model_label=body.model_label,
+        base_url=base_url,
+    )
+    res["prompts"] = format_seat_prompt_bundle(actor, seat_id, base_url=base_url)
+    return res
+
+
+@router.post("/matches/{match_id}/god/phase/force-advance")
+async def god_force_advance_phase(
+    match_id: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    return await actor.force_advance_phase()
+
+
+@router.post("/matches/{match_id}/god/interventions")
+@router.post("/matches/{match_id}/god/god-card")
+async def god_inject_intervention(
+    match_id: str,
+    body: GodInterventionRequest,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    return await actor.inject_god_card(body)
+
+
+@router.delete("/matches/{match_id}/god/interventions/{intervention_id}")
+async def god_cancel_intervention(
+    match_id: str,
+    intervention_id: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    removed = await actor.cancel_queued_god_card(intervention_id)
+    return {"cancelled": removed, "intervention_id": intervention_id}
+
+
+@router.post("/matches/{match_id}/god/bookmarks")
+async def god_create_bookmark(
+    match_id: str,
+    body: CreateBookmarkBody,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor = await ctx.match_manager.get_actor(match_id)
+    bm = Bookmark(
+        bookmark_id=f"bm_{secrets.token_hex(4)}",
+        match_id=match_id,
+        event_seq=body.event_seq,
+        turn_seq=body.turn_seq if body.turn_seq is not None else actor.match.turn_seq,
+        tag=body.tag,
+        note=body.note,
+        created_at=utc_now(),
+    )
+    await ctx.store.create_bookmark(bm)
+    return bm.model_dump(mode="json")
+
+
+@router.get("/matches/{match_id}/god/bookmarks")
+async def god_list_bookmarks(
+    match_id: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    await ctx.match_manager.get_actor(match_id)
+    items = await ctx.store.list_bookmarks(match_id)
+    return {"bookmarks": [b.model_dump(mode="json") for b in items]}
+
+
+@router.delete("/matches/{match_id}/god/bookmarks/{bookmark_id}")
+async def god_delete_bookmark(
+    match_id: str,
+    bookmark_id: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    deleted = await ctx.store.delete_bookmark(match_id, bookmark_id)
+    return {"deleted": deleted, "bookmark_id": bookmark_id}
+
+
+@router.post("/matches/{match_id}/god/fork")
+async def god_fork_match(
+    match_id: str,
+    body: ForkMatchBody,
+    request: Request,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    actor, plain_tokens = await ctx.match_manager.fork_match(
+        match_id,
+        from_turn_seq=body.from_turn_seq,
+        from_event_seq=body.from_event_seq,
+        new_seed=body.seed,
+        seat_overrides=body.seat_overrides,
+        title=body.title,
+    )
+    base_url = resolve_request_base_url(request, ctx.settings)
+    prompts = {
+        s.seat_id: format_seat_prompt_bundle(actor, s.seat_id, base_url=base_url)
+        for s in actor.match.seats
+    }
+    return {
+        "match": actor.build_match_summary_locked(),
+        "seat_tokens": plain_tokens,
+        "prompts": prompts,
+    }
+
+
+@router.post("/matches/{match_id}/god/command")
+async def god_generic_command(
+    match_id: str,
+    cmd: GodControlCommand,
+    request: Request,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    """Unified dispatcher for GodControlCommand (01 section 3.2.7)."""
+    actor = await ctx.match_manager.get_actor(match_id)
+    base_url = resolve_request_base_url(request, ctx.settings)
+    c = cmd.command
+    if c == "pause":
+        await actor.pause(reason=str(cmd.params.get("reason") or "Paused by God"))
+        return {"match": actor.build_match_summary_locked()}
+    if c == "resume":
+        await actor.resume()
+        return {"match": actor.build_match_summary_locked()}
+    if c == "abort":
+        await actor.abort(reason=str(cmd.params.get("reason") or "Aborted by God"))
+        return {"match": actor.build_match_summary_locked()}
+    if c == "nudge_seat" and cmd.target_seat_id:
+        return await actor.nudge_seat(cmd.target_seat_id, base_url=base_url)
+    if c == "force_skip_seat" and cmd.target_seat_id:
+        res = await actor.force_skip_seat(cmd.target_seat_id)
+        return {"skipped": True, "result": _safe_step_result(res)}
+    if c == "override_action" and cmd.target_seat_id:
+        act = ActionInput(
+            action_type=str(cmd.params["action_type"]),
+            payload=dict(cmd.params.get("payload") or {}),
+        )
+        res = await actor.force_skip_seat(cmd.target_seat_id, custom_action=act)
+        return {"overridden": True, "result": _safe_step_result(res)}
+    if c == "adjust_timeout":
+        await actor.adjust_timeout(int(cmd.params.get("timeout_sec", 0)))
+        return {"match": actor.build_match_summary_locked()}
+    if c == "swap_seat_adapter" and cmd.target_seat_id:
+        return await actor.swap_seat_adapter(
+            cmd.target_seat_id,
+            new_adapter_type=AdapterType(cmd.params["adapter_type"]),
+            new_config=dict(cmd.params.get("adapter_config") or {}),
+            display_name=cmd.params.get("display_name"),
+            model_label=cmd.params.get("model_label"),
+            base_url=base_url,
+        )
+    return {"ok": False, "reason": f"Unsupported or incomplete command: {c}"}
+
+
+def _safe_step_result(res: dict[str, Any]) -> dict[str, Any]:
+    out = dict(res)
+    if out.get("next_turn_packet") is not None and hasattr(out["next_turn_packet"], "model_dump"):
+        out["next_turn_packet"] = out["next_turn_packet"].model_dump(mode="json")
+    return out

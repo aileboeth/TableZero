@@ -1,0 +1,424 @@
+import { AnimatePresence, motion } from "motion/react";
+import { useEffect, useMemo, useState } from "react";
+import { api, errorText, godToken } from "../api/client";
+import { useManifest } from "../api/hooks";
+import { useMatchFeed } from "../api/matchFeed";
+import type { AdapterType, DomainEvent, MentalModel, SeatInfo, Thought, ViewProjection } from "../api/types";
+import { ADAPTERS, STATUS } from "../constants";
+import { Danmaku, CostStrip, ObservePane } from "../panels/Feeds";
+import { GodConsole, GodQuickBar } from "../panels/GodConsole";
+import { PromptsDialog } from "../panels/PromptsDialog";
+import { SeatMenu, SeatRail } from "../panels/SeatRail";
+import { Timeline } from "../panels/Timeline";
+import { go, rememberSeatTokens, seatTokenFor } from "../router";
+import { GenericStage } from "../stage/GenericStage";
+import { getStage } from "../stage/registry";
+import { BottomSheet, SHEET_PEEK } from "../ui/BottomSheet";
+import { Avatar, CopyBlock, Modal, fmtDuration, useMediaQuery, useNow, useToast } from "../ui/kit";
+import { Btn, Chip, Odometer, Toggle, spring } from "../ui/motion";
+
+export function MatchRoom({ matchId }: { matchId: string }) {
+  const [tok, setTok] = useState<string | null>(null);
+  const [authErr, setAuthErr] = useState<string | null>(null);
+  useEffect(() => {
+    godToken().then(setTok).catch((e) => setAuthErr(errorText(e)));
+  }, []);
+  const { state: feed } = useMatchFeed(matchId, "god", tok);
+  const match = feed.match;
+  const manifest = useManifest(match?.game_id);
+  const plugin = getStage(match?.game_id);
+  const toast = useToast();
+
+  const [viewer, setViewer] = useState<string>("god");
+  const [reveal, setReveal] = useState(true);
+  const [focus, setFocus] = useState<string | null>(null);
+  const [replaySeq, setReplaySeq] = useState<number | null>(null);
+  const [sheet, setSheet] = useState(0);
+  const wide = useMediaQuery("(min-width: 1500px)");
+  const [danmaku, setDanmaku] = useState(true);
+  const [menu, setMenu] = useState<{ seat: SeatInfo; rect: DOMRect } | null>(null);
+  const [prompts, setPrompts] = useState(false);
+  const [handoff, setHandoff] = useState<SeatInfo | null>(null);
+  const [nudgeCmd, setNudgeCmd] = useState<string | null>(null);
+  const [outcomeOpen, setOutcomeOpen] = useState(true);
+  // only celebrate a finish that happens while we watch (not when opening an old match)
+  const [sawLive, setSawLive] = useState(false);
+  const liveNow = feed.match && !["finished", "aborted"].includes(feed.match.status);
+  useEffect(() => {
+    if (liveNow) setSawLive(true);
+  }, [liveNow]);
+
+  // ── derived view (live god / seat fog / replay) ──
+  const [altView, setAltView] = useState<ViewProjection | null>(null);
+  useEffect(() => {
+    if (viewer === "god" && replaySeq == null) {
+      setAltView(null);
+      return;
+    }
+    let alive = true;
+    const t = setTimeout(async () => {
+      try {
+        const r =
+          replaySeq != null
+            ? await api.god<{ view: ViewProjection }>("GET", `/api/v1/matches/${matchId}/replay/snapshot?event_seq=${replaySeq}&viewer=${encodeURIComponent(viewer)}`)
+            : await api.god<{ view: ViewProjection }>("GET", `/api/v1/matches/${matchId}/god/views/${encodeURIComponent(viewer)}`);
+        if (alive) setAltView(r.view);
+      } catch (e) {
+        if (alive) toast(errorText(e), "err");
+      }
+    }, replaySeq != null ? 120 : 60);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewer, replaySeq, viewer === "god" ? 0 : feed.lastSeq, matchId]);
+
+  const view = viewer === "god" && replaySeq == null ? feed.view : altView ?? (viewer === "god" ? feed.view : null);
+
+  const events: DomainEvent[] = useMemo(() => (replaySeq == null ? feed.events : feed.events.filter((e) => e.event_seq <= replaySeq)), [feed.events, replaySeq]);
+  const thoughts: Thought[] = useMemo(() => (replaySeq == null ? feed.thoughts : feed.thoughts.filter((t) => t.event_seq <= replaySeq)), [feed.thoughts, replaySeq]);
+  const mentalModels: Record<string, MentalModel> = useMemo(() => {
+    if (replaySeq == null) return feed.mentalModels;
+    const m: Record<string, MentalModel> = {};
+    for (const e of events) if (e.event_type === "core.mental_model_updated" && e.payload?.seat_id) m[e.payload.seat_id] = e.payload.mental_model;
+    return m;
+  }, [replaySeq, events, feed.mentalModels]);
+
+  if (authErr) return <Center>拿不到上帝令牌：{authErr}（上帝视角只允许本机 127.0.0.1 访问）</Center>;
+  if (!match) return <Center>{feed.conn === "reconnecting" ? "连接中断，正在重连…" : "正在接入对局…"}</Center>;
+
+  const seats = match.seats;
+  const Stage = plugin?.Stage ?? GenericStage;
+  const st = STATUS[match.status];
+  const alive = seats.filter((s) => !plugin?.seatOut?.(feed.view, s.seat_id)).map((s) => s.seat_id);
+  const over = match.status === "finished" || match.status === "aborted";
+  const godView = viewer === "god";
+
+  const seatActions = (s: SeatInfo) => [
+    { label: "以 TA 的迷雾视角观看", onClick: () => setViewer(s.seat_id) },
+    { label: "催促", disabled: over, onClick: () => api.god<any>("POST", `/api/v1/matches/${matchId}/god/seats/${s.seat_id}/nudge`).then((r) => (r?.nudge_command ? setNudgeCmd(r.nudge_command) : toast("已催促"))).catch((e) => toast(errorText(e), "err")) },
+    { label: "跳过（执行默认动作）", disabled: over, onClick: () => api.god("POST", `/api/v1/matches/${matchId}/god/seats/${s.seat_id}/skip`, { fallback_mode: "plugin_default" }).then(() => toast("已跳过")).catch((e) => toast(errorText(e), "err")) },
+    { label: "热切换控制器", disabled: over, onClick: () => setHandoff(s) },
+    { label: "进场指令 / 重签令牌", onClick: () => setPrompts(true) },
+    ...(s.adapter_type === "human_web"
+      ? [
+          {
+            label: "打开真人席位",
+            onClick: () => {
+              const t = seatTokenFor(matchId, s.seat_id);
+              if (t) go({ name: "seat", matchId, seatId: s.seat_id, token: t });
+              else setPrompts(true);
+            },
+          },
+        ]
+      : []),
+  ];
+
+  return (
+    <div style={{ height: "100%", display: "grid", gridTemplateRows: "auto 1fr", paddingBottom: SHEET_PEEK + 4 }}>
+      {/* ── top bar ── */}
+      <header className="row" style={{ gap: 12, padding: "12px 18px", borderBottom: "1px solid var(--line)", background: "var(--bg-0)", minWidth: 0 }}>
+        <Btn size="sm" icon onClick={() => go({ name: "lobby" })} aria-label="返回">
+          ←
+        </Btn>
+        <div className="col" style={{ gap: 0, minWidth: 0 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <b className="ellipsis" style={{ fontSize: 15, maxWidth: 360 }}>
+              {match.title}
+            </b>
+            <span className={`pill ${st.tone}`}>
+              {match.status === "running" && <i className="dot pulse" />}
+              {st.label}
+            </span>
+            {match.parent_match_id && (
+              <span className="pill vio" style={{ cursor: "pointer" }} onClick={() => go({ name: "match", matchId: match.parent_match_id! })}>
+                分叉自 #{match.forked_from_seq}
+              </span>
+            )}
+          </div>
+          <span className="muted ellipsis" style={{ fontSize: 12 }}>
+            {manifest?.name ?? match.game_id} · <span className="mono">{match.match_id}</span>
+          </span>
+        </div>
+        <span className="grow" />
+        <PhaseClock feed={feed} />
+        <div className="row" style={{ gap: 2, alignItems: "baseline" }}>
+          <span className="muted" style={{ fontSize: 11.5, marginRight: 4 }}>
+            回合
+          </span>
+          <Odometer value={match.current_phase?.round_no ?? feed.turn?.round_no ?? 0} size={20} style={{ fontWeight: 650 }} />
+        </div>
+        <ConnDot conn={feed.conn} />
+        <select className="select" style={{ width: 150, height: 32, padding: "0 28px 0 12px", borderRadius: 999, fontSize: 12.5 }} value={viewer} onChange={(e) => setViewer(e.target.value)}>
+          <option value="god">上帝视角</option>
+          {seats.map((s) => (
+            <option key={s.seat_id} value={s.seat_id}>
+              {s.display_name} 的视野
+            </option>
+          ))}
+        </select>
+        {godView && (
+          <label className="row" style={{ gap: 6, fontSize: 12.5 }} title="在棋盘上标出真实身份">
+            <Toggle checked={reveal} onChange={setReveal} /> 身份
+          </label>
+        )}
+        <label className="row" style={{ gap: 6, fontSize: 12.5 }} title="内心 OS 弹幕飘过棋盘">
+          <Toggle checked={danmaku} onChange={setDanmaku} /> 弹幕
+        </label>
+        <Btn size="sm" onClick={() => setPrompts(true)}>
+          进场指令
+        </Btn>
+      </header>
+
+      {/* ── body ── */}
+      <div className="room-grid" style={{ minHeight: 0 }}>
+        <aside className="scroll" style={{ padding: "14px 10px 14px 16px", minHeight: 0 }}>
+          <SeatRail feed={feed} seats={seats} view={feed.view} plugin={plugin} focus={focus} onFocus={setFocus} onMenu={(seat, rect) => setMenu({ seat, rect })} viewer={viewer} />
+        </aside>
+
+        <main style={{ display: "flex", flexDirection: "column", minHeight: 0, minWidth: 0, padding: "14px 6px" }}>
+          {/* in-flow banner: takes its own row, never covers the board */}
+          <AnimatePresence initial={false}>
+            {(!godView || replaySeq != null) && (
+              <motion.div
+                key="viewbanner"
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={spring.fluid}
+                style={{ overflow: "hidden", flex: "none" }}
+              >
+                <div className="row" style={{ gap: 10, padding: "0 4px 10px", fontSize: 13 }}>
+                  {!godView && (
+                    <>
+                      <span className="pill info" style={{ height: 26 }}>
+                        迷雾视野 · {seats.find((s) => s.seat_id === viewer)?.display_name}
+                      </span>
+                      <span className="muted">只显示这个座位当时能看到的东西</span>
+                    </>
+                  )}
+                  {replaySeq != null && (
+                    <span className="pill warn" style={{ height: 26 }}>
+                      回放中 · 事件 #{replaySeq}
+                    </span>
+                  )}
+                  <span className="grow" />
+                  {!godView && (
+                    <Btn size="xs" onClick={() => setViewer("god")}>
+                      回到上帝视角
+                    </Btn>
+                  )}
+                  {replaySeq != null && (
+                    <Btn size="xs" onClick={() => setReplaySeq(null)}>
+                      回到直播
+                    </Btn>
+                  )}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+          <div className="panel" style={{ flex: 1, minHeight: 0, position: "relative", overflow: "hidden", borderRadius: 18 }}>
+            {danmaku && replaySeq == null && !plugin?.muteDanmaku?.(view) && <Danmaku thoughts={feed.thoughts} seats={seats} />}
+            {/* fixed box: the stage fits itself inside, the shell never scrolls it */}
+            <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column" }}>
+              <Stage
+                manifest={manifest}
+                view={view}
+                viewer={viewer}
+                seats={seats}
+                presences={feed.presences}
+                mentalModels={godView ? mentalModels : {}}
+                pendingActions={godView && replaySeq == null ? feed.pendingActions : {}}
+                thoughts={godView ? thoughts : []}
+                events={events}
+                focusSeat={focus}
+                onFocusSeat={setFocus}
+                reveal={godView && reveal}
+              />
+            </div>
+          </div>
+          <div className="panel" style={{ marginTop: 10, borderRadius: 18 }}>
+            <Timeline events={feed.events} bookmarks={feed.bookmarks} lastSeq={feed.lastSeq} replaySeq={replaySeq} onScrub={setReplaySeq} plugin={plugin} />
+          </div>
+        </main>
+
+        <aside style={{ padding: "14px 16px 14px 10px", minHeight: 0, display: "flex", flexDirection: "column", gap: 10 }}>
+          <CostStrip totals={feed.costTotals} />
+          <ObservePane wide={wide} events={events} thoughts={thoughts} seats={seats} manifest={manifest} plugin={plugin} view={feed.view} focus={focus} mentalModels={mentalModels} onFocus={setFocus} />
+        </aside>
+      </div>
+
+      {/* ── god console bottom sheet ── */}
+      <BottomSheet snaps={[SHEET_PEEK, 0.46, 0.88]} index={sheet} onIndexChange={setSheet} header={<GodQuickBar match={match} queued={feed.queued.length} onExpand={() => setSheet(sheet === 0 ? 1 : 0)} />}>
+        <GodConsole match={match} manifest={manifest} seats={seats} queued={feed.queued} aliveSeatIds={alive} focusSeq={replaySeq ?? feed.lastSeq} />
+      </BottomSheet>
+
+      <SeatMenu seat={menu?.seat ?? null} anchor={menu?.rect ?? null} onClose={() => setMenu(null)} actions={menu ? seatActions(menu.seat) : []} />
+      {prompts && <PromptsDialog open onClose={() => setPrompts(false)} matchId={matchId} seats={seats} />}
+      <HandoffDialog seat={handoff} matchId={matchId} onClose={() => setHandoff(null)} />
+      <Modal open={!!nudgeCmd} onClose={() => setNudgeCmd(null)} title="唤醒命令" width={640}>
+        <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+          CLI 座位不能被后端直接唤醒。把这条命令发给那个智能体，让它重新进入等待循环：
+        </p>
+        {nudgeCmd && <CopyBlock text={nudgeCmd} />}
+      </Modal>
+      <OutcomeCard open={over && sawLive && outcomeOpen && !!match.outcome} onClose={() => setOutcomeOpen(false)} match={match} manifest={manifest} />
+    </div>
+  );
+}
+
+function Center({ children }: { children: React.ReactNode }) {
+  return (
+    <div style={{ height: "100%", display: "grid", placeItems: "center" }}>
+      <motion.div className="panel" initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} transition={spring.bouncy} style={{ padding: "20px 26px", maxWidth: 520, textAlign: "center" }}>
+        {children}
+        <div style={{ marginTop: 14 }}>
+          <Btn size="sm" onClick={() => go({ name: "lobby" })}>
+            返回大厅
+          </Btn>
+        </div>
+      </motion.div>
+    </div>
+  );
+}
+
+function ConnDot({ conn }: { conn: string }) {
+  const c = conn === "live" ? "var(--live)" : conn === "reconnecting" ? "var(--warn)" : "var(--tx-3)";
+  return (
+    <span className="pill" style={{ color: c }} title={`WebSocket：${conn}`}>
+      <i className={`dot ${conn !== "live" ? "pulse" : ""}`} />
+      {conn === "live" ? "实时" : conn === "reconnecting" ? "重连中" : "连接中"}
+    </span>
+  );
+}
+
+export function PhaseClock({ feed }: { feed: ReturnType<typeof useMatchFeed>["state"] }) {
+  const now = useNow(500);
+  const label = feed.match?.current_phase?.phase_label ?? feed.turn?.phase_label;
+  const dl = feed.turn?.deadline_at ?? feed.match?.current_phase?.deadline_at;
+  const left = dl ? (Date.parse(dl) - now) / 1000 : null;
+  const exp = feed.turn?.expected_seats.length ?? 0;
+  const sub = feed.submitted.filter((s) => feed.turn?.expected_seats.includes(s)).length;
+  if (!label) return null;
+  return (
+    <div className="row glass" style={{ gap: 10, padding: "5px 12px 5px 14px", borderRadius: 999 }}>
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.span key={label} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }} transition={spring.snappy} style={{ fontSize: 12.5, fontWeight: 600 }}>
+          {label}
+        </motion.span>
+      </AnimatePresence>
+      {exp > 0 && (
+        <span className="pill num" title="已提交 / 应提交">
+          {sub}/{exp}
+        </span>
+      )}
+      {left != null && feed.match?.status === "running" && (
+        <span className="mono num" style={{ fontSize: 12, color: left < 15 ? "var(--danger)" : "var(--tx-1)" }}>
+          {left > 0 ? fmtDuration(left) : "超时"}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function HandoffDialog({ seat, matchId, onClose }: { seat: SeatInfo | null; matchId: string; onClose: () => void }) {
+  const [type, setType] = useState<AdapterType>("cli");
+  const [label, setLabel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ text: string; link?: string } | null>(null);
+  const toast = useToast();
+  useEffect(() => {
+    setResult(null);
+    setLabel(seat?.model_label ?? "");
+  }, [seat]);
+  return (
+    <Modal open={!!seat} onClose={onClose} title={`热切换 · ${seat?.display_name ?? ""}`} width={620}>
+      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+        局中把这个座位交给另一种控制器，身份与局面保持不变。
+      </p>
+      <div className="row wrap" style={{ gap: 6, marginBottom: 14 }}>
+        {ADAPTERS.map((a) => (
+          <Chip key={a.id} active={type === a.id} layoutGroup="handoff" onClick={() => setType(a.id)}>
+            {a.label}
+          </Chip>
+        ))}
+      </div>
+      <input className="input" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="模型标注（可空）" />
+      <Btn
+        variant="primary"
+        style={{ marginTop: 14 }}
+        disabled={busy || !seat}
+        onClick={async () => {
+          if (!seat) return;
+          setBusy(true);
+          try {
+            const r = await api.god<any>("POST", `/api/v1/matches/${matchId}/god/seats/${seat.seat_id}/handoff`, { adapter_type: type, model_label: label || null, adapter_config: {} });
+            const p = r.prompts ?? {};
+            if (p.seat_token) rememberSeatTokens(matchId, { [seat.seat_id]: p.seat_token });
+            toast("已切换");
+            if (type === "cli" || type === "mcp") setResult({ text: type === "mcp" ? p.mcp : p.powershell });
+            else if (type === "human_web" && p.seat_token) setResult({ text: "", link: `${location.origin}${location.pathname}#/seat/${matchId}/${seat.seat_id}?t=${p.seat_token}` });
+            else onClose();
+          } catch (e) {
+            toast(errorText(e), "err");
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        确认切换
+      </Btn>
+      {result?.text && (
+        <div style={{ marginTop: 16 }}>
+          <CopyBlock label="把这段提示词发给接手的智能体" text={result.text} />
+        </div>
+      )}
+      {result?.link && (
+        <div style={{ marginTop: 16 }}>
+          <CopyBlock label="真人席位链接" text={result.link} compact />
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function OutcomeCard({ open, onClose, match, manifest }: { open: boolean; onClose: () => void; match: NonNullable<ReturnType<typeof useMatchFeed>["state"]["match"]>; manifest: ReturnType<typeof useManifest> }) {
+  const o = match.outcome;
+  const factionLabel = (id: string) => manifest?.factions.find((f) => f.id === id)?.label ?? id;
+  return (
+    <AnimatePresence>
+      {open && o && (
+        <motion.div
+          className="panel"
+          initial={{ opacity: 0, y: 40, scale: 0.9 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: 30, scale: 0.95 }}
+          transition={spring.bouncy}
+          style={{ position: "fixed", left: "50%", top: 84, translateX: "-50%", zIndex: 50, width: "min(480px, calc(100vw - 32px))", padding: 22, borderRadius: 16, background: "#ffffff", borderTop: "3px solid var(--accent)", boxShadow: "var(--shadow-2)" }}
+        >
+          <div className="row between">
+            <span className="pill">终局</span>
+            <button className="btn ghost sm icon" onClick={onClose}>
+              ✕
+            </button>
+          </div>
+          <div style={{ fontSize: 22, fontWeight: 720, margin: "12px 0 6px" }}>{o.winner_factions.map(factionLabel).join("、") || "对局结束"} 获胜</div>
+          <div className="dim" style={{ fontSize: 13.5 }}>
+            {o.reason}
+          </div>
+          <div className="row wrap" style={{ gap: 10, marginTop: 16 }}>
+            {match.seats
+              .filter((s) => o.winner_seats.includes(s.seat_id))
+              .map((s, i) => (
+                <motion.div key={s.seat_id} className="row glass" style={{ gap: 8, padding: "6px 12px 6px 6px", borderRadius: 999 }} initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ ...spring.bouncy, delay: 0.15 + i * 0.07 }}>
+                  <Avatar name={s.display_name} color={s.avatar_color} size="sm" ring="#f59e0b" />
+                  {s.display_name}
+                </motion.div>
+              ))}
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}

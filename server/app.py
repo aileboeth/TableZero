@@ -1,0 +1,449 @@
+"""TableZero FastAPI application assembly, WebSocket endpoint, log redaction, SPA hosting & CLI launch."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import socket
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import uvicorn
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from server.api.deps import AppContext, is_loopback_host
+from server.api.routes_god import router as god_router
+from server.api.routes_lobby import router as lobby_router
+from server.api.routes_replay import router as replay_router
+from server.api.routes_seat import router as seat_router
+from server.api.ws_hub import WsHub
+from server.config import Settings, load_settings
+from server.core._fallback_adapters import load_adapter_factories
+from server.core.errors import ArenaError
+from server.core.match_manager import MatchManager
+from server.core.models import DomainEvent, WsFrameType
+from server.core.registry import PluginRegistry
+from server.core.replay import ReplayEngine
+from server.storage.event_log import EventLogStore
+from server.storage.sqlite_store import SqliteStore
+
+logger = logging.getLogger("tablezero.server")
+
+# Secret / token redaction patterns (P1-5: masks token=, Authorization, sk-, xai-, AIza, gt_, st_)
+_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(token=)[^&\s\"'<>]+", re.IGNORECASE), r"\1***"),
+    (
+        re.compile(
+            r"((?:authorization|x-api-key|x-god-token|x-seat-token)\s*[:=]\s*(?:bearer\s+)?)\S+",
+            re.IGNORECASE,
+        ),
+        r"\1***",
+    ),
+    (re.compile(r"\b(?:sk|xai)-[A-Za-z0-9_\-]{8,}\b"), "***"),
+    (re.compile(r"\bAIza[A-Za-z0-9_\-]{12,}\b"), "***"),
+    (re.compile(r"\b(?:gt|st)_[0-9a-fA-F]{12,}\b"), "***"),
+]
+
+
+def redact_secrets(text: str) -> str:
+    """Mask query tokens, API keys, and auth headers before logging."""
+    result = text
+    for pattern, repl in _SECRET_PATTERNS:
+        result = pattern.sub(repl, result)
+    return result
+
+
+class SecretRedactingLogFilter(logging.Filter):
+    """Logging filter attached to uvicorn & app loggers to guarantee zero secret leakage."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            redacted = redact_secrets(rendered)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+def install_log_redaction() -> None:
+    filt = SecretRedactingLogFilter()
+    for logger_name in ("", "uvicorn", "uvicorn.access", "uvicorn.error", "tablezero.server"):
+        lg = logging.getLogger(logger_name)
+        if not any(isinstance(f, SecretRedactingLogFilter) for f in lg.filters):
+            lg.addFilter(filt)
+
+
+def find_available_port(
+    host: str = "127.0.0.1",
+    start: int = 8765,
+    end: int = 8775,
+) -> int:
+    """Probe TCP ports in [start, end] and return the first bindable port."""
+    for port in range(start, end + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError(f"No available port found in range {host}:{start}-{end}.")
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    registry: PluginRegistry | None = None,
+) -> FastAPI:
+    """Build and wire the full TableZero FastAPI application."""
+    cfg = settings or load_settings()
+    cfg.ensure_directories()
+    install_log_redaction()
+
+    plugin_registry = registry or PluginRegistry()
+    if not plugin_registry.list_game_ids():
+        plugin_registry.discover()
+
+    store = SqliteStore(cfg.db_path)
+    event_log = EventLogStore(cfg.matches_dir)
+    ws_hub = WsHub()
+    key_vault, prompt_generator, seat_manager = load_adapter_factories(cfg)
+
+    match_manager = MatchManager(
+        registry=plugin_registry,
+        store=store,
+        event_log=event_log,
+        seat_manager=seat_manager,
+        ws_hub=ws_hub,
+        settings=cfg,
+        prompt_generator=prompt_generator,
+    )
+    replay_engine = ReplayEngine(
+        registry=plugin_registry,
+        store=store,
+        event_log=event_log,
+        settings=cfg,
+    )
+
+    ctx = AppContext(
+        settings=cfg,
+        registry=plugin_registry,
+        store=store,
+        event_log=event_log,
+        key_vault=key_vault,
+        prompt_generator=prompt_generator,
+        seat_manager=seat_manager,
+        ws_hub=ws_hub,
+        match_manager=match_manager,
+        replay_engine=replay_engine,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await store.connect()
+        recovered = await match_manager.startup_recover()
+        if recovered:
+            logger.info("Crash recovery safely paused %d match(es).", len(recovered))
+        try:
+            yield
+        finally:
+            await match_manager.shutdown()
+            await store.close()
+
+    app = FastAPI(
+        title="TableZero Arena",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.ctx = ctx
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.dev_cors_origins,
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def redacting_access_middleware(request: Request, call_next: Any) -> Response:
+        raw_target = str(request.url.path)
+        if request.url.query:
+            raw_target = f"{raw_target}?{request.url.query}"
+        safe_target = redact_secrets(raw_target)
+        response = await call_next(request)
+        logger.debug("%s %s -> %d", request.method, safe_target, response.status_code)
+        return response
+
+    @app.exception_handler(ArenaError)
+    async def arena_error_handler(_request: Request, exc: ArenaError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content=exc.to_dict())
+
+    # Health check (clean, zero secrets leaked)
+    @app.get("/health")
+    async def health(request: Request) -> dict[str, Any]:
+        host = request.url.hostname or cfg.host
+        port = request.url.port or cfg.port
+        return {
+            "ok": True,
+            "status": "ok",
+            "version": "0.1.0",
+            "base_url": f"{request.url.scheme}://{host}:{port}",
+            "cli_path": str(cfg.cli_script_path),
+            "games_count": len(plugin_registry.list_game_ids()),
+            "games": plugin_registry.list_game_ids(),
+        }
+
+    # REST routers
+    app.include_router(lobby_router)
+    app.include_router(seat_router)
+    app.include_router(god_router)
+    app.include_router(replay_router)
+
+    # WebSocket live/spectator/human endpoint
+    @app.websocket("/ws/matches/{match_id}")
+    async def match_ws_endpoint(
+        websocket: WebSocket,
+        match_id: str,
+        role: str = "god",
+        token: str = "",
+        last_seq: int = 0,
+    ) -> None:
+        client_host = websocket.client.host if websocket.client else None
+
+        if role not in ("god", "seat"):
+            await websocket.close(code=4003, reason="Invalid role")
+            return
+
+        if role == "god":
+            if not is_loopback_host(client_host):
+                await websocket.close(code=4003, reason="God WS restricted to 127.0.0.1")
+                return
+            if not token or token != cfg.god_token:
+                code = 4003 if token.startswith("st_") else 4001
+                await websocket.close(code=code, reason="Invalid god_token")
+                return
+            try:
+                actor = await match_manager.get_actor(match_id)
+            except ArenaError:
+                await websocket.close(code=4004, reason="Match not found")
+                return
+            seat_id: str | None = None
+        else:
+            if not token:
+                await websocket.close(code=4001, reason="Missing seat_token")
+                return
+            try:
+                actor = await match_manager.get_actor(match_id)
+            except ArenaError:
+                await websocket.close(code=4004, reason="Match not found")
+                return
+            seat = actor.resolve_seat_by_token(token)
+            if seat is None:
+                await websocket.close(code=4001, reason="Invalid seat_token")
+                return
+            seat_id = seat.seat_id
+
+        await websocket.accept()
+        client = ws_hub.register(websocket, match_id, role=role, seat_id=seat_id)  # type: ignore[arg-type]
+        try:
+            snap_payload, missed_events, missed_thoughts = await actor.build_ws_snapshot(
+                role=role,
+                seat_id=seat_id,
+                last_seq=max(0, int(last_seq)),
+            )
+            await ws_hub.send_snapshot_full(
+                client,
+                snap_payload,
+                seq=int(snap_payload.get("last_event_seq", 0)),
+            )
+
+            # Catch-up missed events after last_seq
+            for ev in missed_events:
+                if isinstance(ev, DomainEvent):
+                    frame = ws_hub._build_frame(
+                        WsFrameType.EVENT_APPENDED,
+                        match_id,
+                        {"event": ev.model_dump(mode="json")},
+                        seq=ev.event_seq,
+                    )
+                    await ws_hub.send_to_client(client, frame)
+
+            if role == "god":
+                for th in missed_thoughts:
+                    frame = ws_hub._build_frame(
+                        WsFrameType.THOUGHT_EMITTED,
+                        match_id,
+                        {
+                            "event_seq": th.get("event_seq", 0),
+                            "round_no": th.get("round_no", 0),
+                            "phase_id": th.get("phase_id", ""),
+                            "turn_seq": th.get("turn_seq", 0),
+                            "seat_id": th.get("seat_id", ""),
+                            "inner_thought": th.get("inner_thought", ""),
+                            "thought": th.get("thought", th.get("inner_thought", "")),
+                            "mental_model": th.get("mental_model"),
+                            "timestamp": th.get("timestamp", ""),
+                        },
+                        seq=int(th.get("event_seq", 0)),
+                    )
+                    await ws_hub.send_to_client(client, frame)
+
+            # Keepalive receive loop
+            while True:
+                raw_msg = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw_msg)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("type") == "ping":
+                    await ws_hub.send_to_client(client, {"frame_type": "pong", "type": "pong"})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            ws_hub.unregister(client)
+
+    # Single-port SPA static hosting (`web/dist`) with loopback god_token injection
+    _mount_spa_routes(app, cfg)
+
+    return app
+
+
+def _mount_spa_routes(app: FastAPI, cfg: Settings) -> None:
+    dist_dir = cfg.web_dist_dir
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web-assets")
+
+    def _render_index_html(request: Request) -> Response:
+        index_file = dist_dir / "index.html"
+        if not index_file.is_file():
+            return HTMLResponse(
+                content=(
+                    "<html><body style='background:#0B1020;color:#E2E8F0;font-family:system-ui,sans-serif;padding:40px;line-height:1.6;'>"
+                    "<h2>TableZero Backend Online (Headless API Mode)</h2>"
+                    "<p>Frontend bundle is detached (not found at <code>web/dist/index.html</code> or <code>TABLEZERO_WEB_DIST</code>).</p>"
+                    "<ul>"
+                    "<li>Interactive API Docs: <a style='color:#38BDF8' href='/docs'>/docs</a></li>"
+                    "<li>OpenAPI Schema: <a style='color:#38BDF8' href='/openapi.json'>/openapi.json</a></li>"
+                    "<li>Health Check: <a style='color:#38BDF8' href='/health'>/health</a></li>"
+                    "<li>Local Bootstrap (<code>god_token</code>): <a style='color:#38BDF8' href='/api/v1/bootstrap'>/api/v1/bootstrap</a></li>"
+                    "<li>Registered Games: <a style='color:#38BDF8' href='/api/v1/games'>/api/v1/games</a></li>"
+                    "</ul>"
+                    "<p>Any external local dev server on <code>http://localhost:*</code> or <code>http://127.0.0.1:*</code> is allowed via CORS. "
+                    "Build your frontend into <code>web/dist/</code> (or set <code>TABLEZERO_WEB_DIST</code>) for single-port hosting.</p>"
+                    "</body></html>"
+                ),
+                status_code=200,
+            )
+        html_text = index_file.read_text(encoding="utf-8")
+        client_host = request.client.host if request.client else None
+        if is_loopback_host(client_host):
+            token_js = json.dumps(cfg.god_token)
+            inject = f"<script>window.__TABLEZERO_GOD_TOKEN__={token_js};</script>"
+            if "</head>" in html_text:
+                html_text = html_text.replace("</head>", f"{inject}</head>", 1)
+            else:
+                html_text = inject + html_text
+        return HTMLResponse(content=html_text, status_code=200)
+
+    @app.get("/", include_in_schema=False)
+    async def spa_root(request: Request) -> Response:
+        return _render_index_html(request)
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def spa_fallback(full_path: str, request: Request) -> Response:
+        if full_path.startswith(("api/", "ws/", "health", "docs", "openapi.json", "redoc")):
+            return JSONResponse(status_code=404, content={"error_code": "ERR_NOT_FOUND", "message": "Not found."})
+        candidate = (dist_dir / full_path).resolve()
+        if dist_dir.is_dir() and candidate.is_file():
+            try:
+                candidate.relative_to(dist_dir.resolve())
+                return Response(content=candidate.read_bytes(), media_type=_guess_media_type(candidate))
+            except ValueError:
+                pass
+        return _render_index_html(request)
+
+
+def _guess_media_type(path: Path) -> str:
+    ext = path.suffix.lower()
+    mapping = {
+        ".js": "application/javascript; charset=utf-8",
+        ".mjs": "application/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".ico": "image/x-icon",
+        ".json": "application/json; charset=utf-8",
+        ".woff2": "font/woff2",
+        ".html": "text/html; charset=utf-8",
+    }
+    return mapping.get(ext, "application/octet-stream")
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Launch TableZero local server with automatic port probing (8765-8775)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    parser = argparse.ArgumentParser(description="TableZero Local Arena Server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--strict-port", action="store_true", help="Fail if --port is busy instead of probing 8765-8775.")
+    parser.add_argument("--reload", action="store_true")
+    parser.add_argument("--log-level", default="info")
+    args = parser.parse_args(argv)
+
+    port = args.port
+    if not args.strict_port:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((args.host, port))
+        except OSError:
+            port = find_available_port(args.host, start=8765, end=8775)
+
+    os.environ["TABLEZERO_HOST"] = args.host
+    os.environ["TABLEZERO_PORT"] = str(port)
+    settings = load_settings(host=args.host, port=port)
+    install_log_redaction()
+    print(f"[TableZero] Starting on http://{settings.host}:{settings.port}")
+
+    if args.reload:
+        uvicorn.run(
+            "server.app:create_app",
+            factory=True,
+            host=settings.host,
+            port=settings.port,
+            reload=True,
+            log_level=args.log_level,
+        )
+    else:
+        app = create_app(settings=settings)
+        uvicorn.run(
+            app,
+            host=settings.host,
+            port=settings.port,
+            log_level=args.log_level,
+        )
+
+
+if __name__ == "__main__":
+    main()
