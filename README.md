@@ -142,11 +142,12 @@ npm run build
 
 ---
 
-## 安全与本地隐私设计
+## 安全、日志与本地隐私设计
 
 - 后端默认**严格仅绑定 `127.0.0.1`**，所有上帝接口与上帝 WebSocket 同时校验回环来源与随机 `god_token`。
 - `cli/arena.py` 强制禁用系统代理（`ProxyHandler({})`），防止本机回环流量误走代理；外部 BYOK API 流量走独立的 `UPSTREAM_PROXY`。
 - 密钥永不写入 SQLite 数据库、JSONL 事件流或导出战报；后端日志中间件自动脱敏 `token=`、`Authorization`、`sk-*`、`xai-*`、`AIza*`、`gt_*`、`st_*`。
+- **排错日志**：服务端自动将带脱敏的滚动运行日志与异常堆栈写入 `data/logs/server.log`（5MB × 5 份滚动，已加入 `.gitignore`），单局全部事件与内心 OS 完整记录在 `data/matches/<match_id>/events.jsonl`。
 
 ---
 

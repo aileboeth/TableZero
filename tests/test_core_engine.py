@@ -644,3 +644,31 @@ def test_system_auto_spin_circuit_breaker_pauses_match(tmp_path: Path):
             if e["event_type"] == "core.match_paused" and "circuit breaker" in str(e["payload"].get("reason", "")).lower()
         ]
         assert len(pause_evs) == 1
+
+
+def test_file_logging_writes_redacted_server_log(tmp_path: Path):
+    import logging
+
+    settings = load_settings(data_dir=tmp_path / "data", god_token="gt_filelog_secret_0011223344556677")
+    reg = PluginRegistry()
+    reg.register(MultiModeDummyPlugin())
+    app = create_app(settings=settings, registry=reg)
+
+    with TestClient(app) as client:
+        r = client.get("/health?token=st_aabbccddeeff001122334455")
+        assert r.status_code == 200
+        assert r.json()["log_file"] == str(settings.server_log_path)
+        logging.getLogger("server.adapters.api_hosted").warning(
+            "Upstream test failed with key sk-1234567890abcdef and xai-secret987654321"
+        )
+
+    assert settings.server_log_path.is_file()
+    log_text = settings.server_log_path.read_text(encoding="utf-8")
+    assert "TableZero server starting" in log_text
+    assert "GET /health?token=*** -> 200" in log_text
+    assert "st_aabbccddeeff001122334455" not in log_text
+    assert "gt_filelog_secret_0011223344556677" not in log_text
+    assert "sk-1234567890abcdef" not in log_text
+    assert "xai-secret987654321" not in log_text
+    # Ensure no duplicate propagation lines for tablezero.server
+    assert log_text.count("GET /health?token=*** -> 200") == 1

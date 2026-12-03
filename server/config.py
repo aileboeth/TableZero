@@ -87,6 +87,14 @@ class Settings(BaseModel):
         return self.resolved_data_dir / "exports"
 
     @property
+    def logs_dir(self) -> Path:
+        return self.resolved_data_dir / "logs"
+
+    @property
+    def server_log_path(self) -> Path:
+        return self.logs_dir / "server.log"
+
+    @property
     def web_dist_dir(self) -> Path:
         return self.web_dist_override if self.web_dist_override is not None else (self.project_root / "web" / "dist")
 
@@ -110,6 +118,7 @@ class Settings(BaseModel):
         self.resolved_data_dir.mkdir(parents=True, exist_ok=True)
         self.matches_dir.mkdir(parents=True, exist_ok=True)
         self.exports_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
 
     def get_env_value(self, key: str) -> str | None:
         """Resolve an env var with priority: .env.local/.env -> os.environ."""

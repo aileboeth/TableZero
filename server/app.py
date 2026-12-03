@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import socket
@@ -76,12 +77,71 @@ class SecretRedactingLogFilter(logging.Filter):
         return True
 
 
+class RedactingFormatter(logging.Formatter):
+    """Formatter that guarantees secrets are redacted across message and exception tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
+
+_MANAGED_LOGGERS = (
+    "tablezero",
+    "server",
+    "uvicorn",
+    "uvicorn.access",
+    "uvicorn.error",
+)
+
+
 def install_log_redaction() -> None:
     filt = SecretRedactingLogFilter()
-    for logger_name in ("", "uvicorn", "uvicorn.access", "uvicorn.error", "tablezero.server"):
+    for logger_name in ("", *_MANAGED_LOGGERS):
         lg = logging.getLogger(logger_name)
         if not any(isinstance(f, SecretRedactingLogFilter) for f in lg.filters):
             lg.addFilter(filt)
+
+
+def attach_file_logging(log_path: Path) -> RotatingFileHandler:
+    """Attach a UTF-8 rotating file handler (5MB x 5) with secret redaction."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(
+        filename=str(log_path),
+        maxBytes=5 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+        delay=True,
+    )
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(
+        RedactingFormatter(
+            fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    handler.addFilter(SecretRedactingLogFilter())
+
+    for logger_name in _MANAGED_LOGGERS:
+        lg = logging.getLogger(logger_name)
+        if lg.level == logging.NOTSET or lg.level > logging.INFO:
+            lg.setLevel(logging.INFO)
+        lg.addHandler(handler)
+    return handler
+
+
+def detach_file_logging(handler: RotatingFileHandler | None) -> None:
+    """Cleanly detach and close a rotating file handler (prevents Windows file locks)."""
+    if handler is None:
+        return
+    for logger_name in _MANAGED_LOGGERS:
+        logging.getLogger(logger_name).removeHandler(handler)
+    try:
+        handler.flush()
+    except Exception:
+        pass
+    try:
+        handler.close()
+    except Exception:
+        pass
 
 
 def find_available_port(
@@ -151,6 +211,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        file_handler = attach_file_logging(cfg.server_log_path)
+        logger.info("TableZero server starting (log=%s)", cfg.server_log_path)
         await store.connect()
         recovered = await match_manager.startup_recover()
         if recovered:
@@ -158,8 +220,10 @@ def create_app(
         try:
             yield
         finally:
+            logger.info("TableZero server shutting down.")
             await match_manager.shutdown()
             await store.close()
+            detach_file_logging(file_handler)
 
     app = FastAPI(
         title="TableZero Arena",
@@ -183,12 +247,21 @@ def create_app(
         if request.url.query:
             raw_target = f"{raw_target}?{request.url.query}"
         safe_target = redact_secrets(raw_target)
-        response = await call_next(request)
-        logger.debug("%s %s -> %d", request.method, safe_target, response.status_code)
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception("Unhandled error on %s %s", request.method, safe_target)
+            raise
+        if response.status_code >= 500:
+            logger.error("%s %s -> %d", request.method, safe_target, response.status_code)
+        else:
+            logger.info("%s %s -> %d", request.method, safe_target, response.status_code)
         return response
 
     @app.exception_handler(ArenaError)
     async def arena_error_handler(_request: Request, exc: ArenaError) -> JSONResponse:
+        if exc.http_status >= 500:
+            logger.error("ArenaError %s (%d): %s", exc.error_code.value, exc.http_status, exc.message)
         return JSONResponse(status_code=exc.http_status, content=exc.to_dict())
 
     # Health check (clean, zero secrets leaked)
@@ -202,6 +275,7 @@ def create_app(
             "version": "0.1.0",
             "base_url": f"{request.url.scheme}://{host}:{port}",
             "cli_path": str(cfg.cli_script_path),
+            "log_file": str(cfg.server_log_path),
             "games_count": len(plugin_registry.list_game_ids()),
             "games": plugin_registry.list_game_ids(),
         }
@@ -425,6 +499,7 @@ def main(argv: list[str] | None = None) -> None:
     settings = load_settings(host=args.host, port=port)
     install_log_redaction()
     print(f"[TableZero] Starting on http://{settings.host}:{settings.port}")
+    print(f"[TableZero] Server log: {settings.server_log_path}")
 
     if args.reload:
         uvicorn.run(
