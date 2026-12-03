@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import random
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 import aiosqlite
 
@@ -170,8 +171,9 @@ class SqliteStore:
 
     async def connect(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(str(self.db_path))
+        conn = await aiosqlite.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA busy_timeout=15000;")
         await conn.execute("PRAGMA journal_mode=WAL;")
         await conn.execute("PRAGMA synchronous=NORMAL;")
         await conn.execute("PRAGMA foreign_keys=ON;")
@@ -181,6 +183,11 @@ class SqliteStore:
 
     async def close(self) -> None:
         if self._conn is not None:
+            try:
+                if self._conn.in_transaction:
+                    await self._conn.rollback()
+            except Exception:
+                pass
             await self._conn.close()
             self._conn = None
 
@@ -190,13 +197,28 @@ class SqliteStore:
             raise RuntimeError("SqliteStore is not connected. Call `await store.connect()` first.")
         return self._conn
 
+    @asynccontextmanager
+    async def _write_tx(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Serialize writes and guarantee rollback on errors or task cancellation."""
+        async with self._lock:
+            conn = self.conn
+            try:
+                yield conn
+                await conn.commit()
+            except BaseException:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    pass
+                raise
+
     # ------------------------------------------------------------------
     # Matches & Seats
     # ------------------------------------------------------------------
 
     async def save_match(self, match: Match) -> None:
-        async with self._lock:
-            await self.conn.execute(
+        async with self._write_tx() as conn:
+            await conn.execute(
                 """
                 INSERT INTO matches (
                     match_id, game_id, game_version, title, status, seed,
@@ -241,7 +263,6 @@ class SqliteStore:
             )
             for seat in match.seats:
                 await self._upsert_seat_unlocked(match.match_id, seat)
-            await self.conn.commit()
 
     async def _upsert_seat_unlocked(self, match_id: str, seat: Seat) -> None:
         safe_config = _strip_secret_config_fields(seat.adapter_config)
@@ -279,9 +300,8 @@ class SqliteStore:
         )
 
     async def save_seat(self, match_id: str, seat: Seat) -> None:
-        async with self._lock:
+        async with self._write_tx():
             await self._upsert_seat_unlocked(match_id, seat)
-            await self.conn.commit()
 
     async def load_match(self, match_id: str) -> Match | None:
         async with self._lock:
@@ -415,8 +435,8 @@ class SqliteStore:
         now_iso = utc_now().isoformat()
         pending_dict = {k: v.model_dump(mode="json") for k, v in pending_actions.items()}
         queued_list = [q.model_dump(mode="json") for q in queued_god]
-        async with self._lock:
-            await self.conn.execute(
+        async with self._write_tx() as conn:
+            await conn.execute(
                 """
                 INSERT INTO snapshots (
                     match_id, turn_seq, event_seq, round_no, phase_id,
@@ -454,7 +474,6 @@ class SqliteStore:
                     now_iso,
                 ),
             )
-            await self.conn.commit()
 
     async def update_snapshot_pending(
         self,
@@ -470,8 +489,8 @@ class SqliteStore:
         now_iso = utc_now().isoformat()
         pending_dict = {k: v.model_dump(mode="json") for k, v in pending_actions.items()}
         queued_list = [q.model_dump(mode="json") for q in queued_god]
-        async with self._lock:
-            await self.conn.execute(
+        async with self._write_tx() as conn:
+            await conn.execute(
                 """
                 UPDATE snapshots
                 SET event_seq = ?,
@@ -493,7 +512,6 @@ class SqliteStore:
                     turn_seq,
                 ),
             )
-            await self.conn.commit()
 
     async def get_latest_snapshot(self, match_id: str) -> SnapshotRecord | None:
         async with self._lock:
@@ -636,8 +654,8 @@ class SqliteStore:
         response: dict[str, Any],
     ) -> None:
         now_iso = utc_now().isoformat()
-        async with self._lock:
-            await self.conn.execute(
+        async with self._write_tx() as conn:
+            await conn.execute(
                 """
                 INSERT OR REPLACE INTO turn_receipts (
                     match_id, turn_token, seat_id, turn_seq, window_id,
@@ -655,15 +673,14 @@ class SqliteStore:
                     now_iso,
                 ),
             )
-            await self.conn.commit()
 
     # ------------------------------------------------------------------
     # Bookmarks
     # ------------------------------------------------------------------
 
     async def create_bookmark(self, bookmark: Bookmark) -> Bookmark:
-        async with self._lock:
-            await self.conn.execute(
+        async with self._write_tx() as conn:
+            await conn.execute(
                 """
                 INSERT INTO bookmarks (
                     bookmark_id, match_id, event_seq, turn_seq, tag, note, created_at
@@ -679,7 +696,6 @@ class SqliteStore:
                     bookmark.created_at.isoformat(),
                 ),
             )
-            await self.conn.commit()
             return bookmark
 
     async def list_bookmarks(self, match_id: str) -> list[Bookmark]:
@@ -703,12 +719,11 @@ class SqliteStore:
             ]
 
     async def delete_bookmark(self, match_id: str, bookmark_id: str) -> bool:
-        async with self._lock:
-            cur = await self.conn.execute(
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
                 "DELETE FROM bookmarks WHERE match_id = ? AND bookmark_id = ?",
                 (match_id, bookmark_id),
             )
-            await self.conn.commit()
             return cur.rowcount > 0
 
 

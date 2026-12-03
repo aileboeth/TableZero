@@ -661,6 +661,7 @@ def test_file_logging_writes_redacted_server_log(tmp_path: Path):
         logging.getLogger("server.adapters.api_hosted").warning(
             "Upstream test failed with key sk-1234567890abcdef and xai-secret987654321"
         )
+        logging.getLogger("uvicorn.error").error("single-uvicorn-error-marker")
 
     assert settings.server_log_path.is_file()
     log_text = settings.server_log_path.read_text(encoding="utf-8")
@@ -670,5 +671,6 @@ def test_file_logging_writes_redacted_server_log(tmp_path: Path):
     assert "gt_filelog_secret_0011223344556677" not in log_text
     assert "sk-1234567890abcdef" not in log_text
     assert "xai-secret987654321" not in log_text
-    # Ensure no duplicate propagation lines for tablezero.server
+    # Ensure no duplicate propagation lines for tablezero.server or uvicorn.error
     assert log_text.count("GET /health?token=*** -> 200") == 1
+    assert log_text.count("single-uvicorn-error-marker") == 1

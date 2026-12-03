@@ -2570,9 +2570,16 @@ class MatchActor:
         )
 
     def _cancel_timer(self) -> None:
-        if self._turn_timer_task is not None and not self._turn_timer_task.done():
-            self._turn_timer_task.cancel()
+        task = self._turn_timer_task
         self._turn_timer_task = None
+        if task is None or task.done():
+            return
+        try:
+            if task is asyncio.current_task():
+                return
+        except RuntimeError:
+            pass
+        task.cancel()
 
     async def _turn_timer_watchdog(self, expected_turn_seq: int, delay_sec: float) -> None:
         try:

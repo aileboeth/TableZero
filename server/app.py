@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -12,7 +13,7 @@ import socket
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, IO
 
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -84,7 +85,7 @@ class RedactingFormatter(logging.Formatter):
         return redact_secrets(super().format(record))
 
 
-_MANAGED_LOGGERS = (
+_REDACT_LOGGERS = (
     "tablezero",
     "server",
     "uvicorn",
@@ -92,10 +93,18 @@ _MANAGED_LOGGERS = (
     "uvicorn.error",
 )
 
+# uvicorn.error propagates to uvicorn by default, so attaching only to uvicorn avoids duplicate lines.
+_FILE_LOGGERS = (
+    "tablezero",
+    "server",
+    "uvicorn",
+    "uvicorn.access",
+)
+
 
 def install_log_redaction() -> None:
     filt = SecretRedactingLogFilter()
-    for logger_name in ("", *_MANAGED_LOGGERS):
+    for logger_name in ("", *_REDACT_LOGGERS):
         lg = logging.getLogger(logger_name)
         if not any(isinstance(f, SecretRedactingLogFilter) for f in lg.filters):
             lg.addFilter(filt)
@@ -120,7 +129,7 @@ def attach_file_logging(log_path: Path) -> RotatingFileHandler:
     )
     handler.addFilter(SecretRedactingLogFilter())
 
-    for logger_name in _MANAGED_LOGGERS:
+    for logger_name in _FILE_LOGGERS:
         lg = logging.getLogger(logger_name)
         if lg.level == logging.NOTSET or lg.level > logging.INFO:
             lg.setLevel(logging.INFO)
@@ -132,7 +141,7 @@ def detach_file_logging(handler: RotatingFileHandler | None) -> None:
     """Cleanly detach and close a rotating file handler (prevents Windows file locks)."""
     if handler is None:
         return
-    for logger_name in _MANAGED_LOGGERS:
+    for logger_name in _FILE_LOGGERS:
         logging.getLogger(logger_name).removeHandler(handler)
     try:
         handler.flush()
@@ -142,6 +151,99 @@ def detach_file_logging(handler: RotatingFileHandler | None) -> None:
         handler.close()
     except Exception:
         pass
+
+
+class InstanceLockError(RuntimeError):
+    """Raised when another TableZero server already owns the same data directory."""
+
+
+class DataDirInstanceLock:
+    """OS-level non-blocking exclusive lock preventing two servers from sharing one data_dir."""
+
+    def __init__(self, lock_path: Path, meta_path: Path, *, host: str, port: int) -> None:
+        self.lock_path = lock_path
+        self.meta_path = meta_path
+        self.host = host
+        self.port = port
+        self._fh: IO[bytes] | None = None
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.lock_path, "a+b")
+        try:
+            fh.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            fh.close()
+            detail = self._describe_existing_owner()
+            raise InstanceLockError(
+                f"Another TableZero server is already running for data directory '{self.lock_path.parent}'{detail}. "
+                "Stop the existing server first (or run scripts/start.ps1 -Restart), "
+                "or set TABLEZERO_DATA_DIR to a separate directory."
+            ) from exc
+
+        self._fh = fh
+        meta = {
+            "pid": os.getpid(),
+            "host": self.host,
+            "port": self.port,
+            "url": f"http://{self.host}:{self.port}",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            self.meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        if self._fh is None:
+            return
+        fh = self._fh
+        self._fh = None
+        try:
+            self.meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            fh.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def _describe_existing_owner(self) -> str:
+        if not self.meta_path.is_file():
+            return ""
+        try:
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            pid = meta.get("pid")
+            url = meta.get("url")
+            parts = []
+            if pid:
+                parts.append(f"PID {pid}")
+            if url:
+                parts.append(str(url))
+            return f" ({', '.join(parts)})" if parts else ""
+        except Exception:
+            return ""
 
 
 def find_available_port(
@@ -212,17 +314,28 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         file_handler = attach_file_logging(cfg.server_log_path)
-        logger.info("TableZero server starting (log=%s)", cfg.server_log_path)
-        await store.connect()
-        recovered = await match_manager.startup_recover()
-        if recovered:
-            logger.info("Crash recovery safely paused %d match(es).", len(recovered))
+        instance_lock = DataDirInstanceLock(
+            cfg.instance_lock_path,
+            cfg.instance_meta_path,
+            host=cfg.host,
+            port=cfg.port,
+        )
+        connected = False
         try:
+            instance_lock.acquire()
+            logger.info("TableZero server starting (log=%s)", cfg.server_log_path)
+            await store.connect()
+            connected = True
+            recovered = await match_manager.startup_recover()
+            if recovered:
+                logger.info("Crash recovery safely paused %d match(es).", len(recovered))
             yield
         finally:
             logger.info("TableZero server shutting down.")
             await match_manager.shutdown()
-            await store.close()
+            if connected:
+                await store.close()
+            instance_lock.release()
             detach_file_logging(file_handler)
 
     app = FastAPI(

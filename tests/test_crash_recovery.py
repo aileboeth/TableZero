@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
+import time
 
 from fastapi.testclient import TestClient
+import pytest
 
-from server.app import create_app
+from server.app import InstanceLockError, create_app
 from server.config import load_settings
 from server.core.models import MatchStatus, PollStatus
 from server.core.registry import PluginRegistry
@@ -200,3 +203,95 @@ def test_crash_restart_safe_freeze_active_tokens_idempotency_and_anti_tamper(tmp
         ).json()
         assert snap["view"]["private_state"]["all_seats"]["seat_1"]["room"] == "medbay"
         assert any("先去医疗室探测情况" in t.get("inner_thought", "") for t in tl["inner_thoughts"])
+
+
+def test_turn_timeout_pause_commits_cleanly_without_locking_sqlite(tmp_path: Path):
+    """Regression: _turn_timer_watchdog -> _pause_locked -> _cancel_timer must NOT self-cancel mid-SQLite-tx."""
+    data_dir = tmp_path / "data"
+    god_token = "gt_timeout_commit_test_0123456789abcdef"
+    settings = load_settings(data_dir=data_dir, god_token=god_token)
+    reg = PluginRegistry()
+    reg.discover()
+    app = create_app(settings=settings, registry=reg)
+    god_headers = {"X-God-Token": god_token}
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/v1/matches",
+            headers=god_headers,
+            json={
+                "game_id": "space_impostor",
+                "title": "Timeout Watchdog Commit Test",
+                "seed": 42,
+                "config": {"preset_id": "compact_4p"},
+                "seats": [
+                    {"seat_id": f"seat_{i}", "display_name": f"CLI-{i}", "adapter_type": "cli"}
+                    for i in range(1, 5)
+                ],
+                "auto_start": True,
+            },
+        )
+        assert r.status_code == 200, r.text
+        match_id = r.json()["match"]["match_id"]
+
+        # Arm a 1-second turn timeout watchdog (PAUSE_FOR_GOD)
+        adj = client.post(
+            f"/api/v1/matches/{match_id}/god/timeout",
+            headers=god_headers,
+            json={"timeout_sec": 1},
+        )
+        assert adj.status_code == 200, adj.text
+
+        # Wait up to 4 seconds for watchdog to fire and commit PAUSED state
+        deadline = time.monotonic() + 4.0
+        status = "running"
+        while time.monotonic() < deadline:
+            cur = client.get(f"/api/v1/matches/{match_id}", headers=god_headers).json()["match"]
+            status = cur["status"]
+            if status == MatchStatus.PAUSED.value:
+                break
+            time.sleep(0.1)
+        assert status == MatchStatus.PAUSED.value
+
+        # Verify from an EXTERNAL SQLite connection that:
+        # 1) status='paused' was actually committed to disk
+        # 2) NO dangling uncommitted write lock blocks BEGIN IMMEDIATE
+        ext_conn = sqlite3.connect(str(settings.db_path), timeout=1.0)
+        try:
+            row = ext_conn.execute(
+                "SELECT status FROM matches WHERE match_id = ?",
+                (match_id,),
+            ).fetchone()
+            assert row is not None and row[0] == MatchStatus.PAUSED.value
+            ext_conn.execute("BEGIN IMMEDIATE")
+            ext_conn.execute("ROLLBACK")
+        finally:
+            ext_conn.close()
+
+
+def test_single_instance_lock_blocks_second_server_on_same_data_dir(tmp_path: Path):
+    """A second TableZero instance sharing the same data_dir must fail fast before touching SQLite."""
+    data_dir = tmp_path / "data"
+    settings1 = load_settings(data_dir=data_dir, god_token="gt_lock_one_0123456789abcdef")
+    settings2 = load_settings(data_dir=data_dir, port=8766, god_token="gt_lock_two_0123456789abcdef")
+
+    reg1 = PluginRegistry()
+    reg1.discover()
+    reg2 = PluginRegistry()
+    reg2.discover()
+
+    app1 = create_app(settings=settings1, registry=reg1)
+    app2 = create_app(settings=settings2, registry=reg2)
+
+    with TestClient(app1) as client1:
+        assert client1.get("/health").status_code == 200
+        assert settings1.instance_meta_path.is_file()
+
+        with pytest.raises(InstanceLockError, match="already running"):
+            with TestClient(app2):
+                pass
+
+    # Once instance #1 shuts down cleanly, instance #2 can acquire the lock and boot normally
+    assert not settings1.instance_meta_path.is_file()
+    with TestClient(app2) as client2:
+        assert client2.get("/health").status_code == 200

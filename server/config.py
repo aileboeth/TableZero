@@ -95,6 +95,14 @@ class Settings(BaseModel):
         return self.logs_dir / "server.log"
 
     @property
+    def instance_lock_path(self) -> Path:
+        return self.resolved_data_dir / "server.lock"
+
+    @property
+    def instance_meta_path(self) -> Path:
+        return self.resolved_data_dir / "server.instance.json"
+
+    @property
     def web_dist_dir(self) -> Path:
         return self.web_dist_override if self.web_dist_override is not None else (self.project_root / "web" / "dist")
 
