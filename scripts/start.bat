@@ -6,4 +6,6 @@ if errorlevel 1 (
     echo [TableZero] Exited with error code %errorlevel%.
     echo [TableZero] Check data\logs\server.log for troubleshooting details.
     pause
+    exit /b %errorlevel%
 )
+exit /b 0

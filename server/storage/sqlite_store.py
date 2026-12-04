@@ -729,7 +729,15 @@ class SqliteStore:
 
 def _strip_secret_config_fields(config: dict[str, Any]) -> dict[str, Any]:
     """Never persist raw API keys or tokens into SQLite match_seats.adapter_config_json."""
-    forbidden = {"api_key", "raw_api_key", "secret", "seat_token", "god_token", "authorization"}
+    forbidden = {
+        "api_key",
+        "inline_api_key",
+        "raw_api_key",
+        "secret",
+        "seat_token",
+        "god_token",
+        "authorization",
+    }
     cleaned: dict[str, Any] = {}
     for k, v in config.items():
         if k.lower() in forbidden:

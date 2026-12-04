@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Request
 
@@ -23,6 +24,8 @@ from server.storage.event_log import EventLogStore
 from server.storage.sqlite_store import SqliteStore
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+ALLOWED_HOST_HEADER_NAMES: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+TESTCLIENT_HOST_HEADER_NAMES: frozenset[str] = frozenset({"testserver", "testclient"})
 
 
 @dataclass
@@ -49,6 +52,95 @@ def is_loopback_host(host: str | None) -> bool:
     return host.lower() in LOOPBACK_HOSTS
 
 
+def parse_host_header(raw_host: str | None) -> tuple[str, int | None] | None:
+    """Safely parse an HTTP/WS `Host` header into `(hostname, optional_port)`.
+
+    Supports `host`, `host:port`, `[::1]`, `[::1]:port`, and bare `::1`.
+    Returns `None` on empty, malformed, or ambiguous authority strings.
+    """
+    if not raw_host:
+        return None
+    value = raw_host.strip()
+    if not value:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ch in ",@/\\?#" for ch in value):
+        return None
+
+    if value.startswith("["):
+        close_idx = value.find("]")
+        if close_idx <= 1:
+            return None
+        ipv6_host = value[1:close_idx].lower()
+        rest = value[close_idx + 1 :]
+        if not rest:
+            return (ipv6_host, None)
+        if not rest.startswith(":"):
+            return None
+        port_str = rest[1:]
+        if not (port_str.isascii() and port_str.isdigit()):
+            return None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        return (ipv6_host, port)
+
+    if value == "::1":
+        return ("::1", None)
+
+    if value.count(":") > 1:
+        return None
+
+    if ":" in value:
+        host_part, port_str = value.split(":", 1)
+        if not host_part or not (port_str.isascii() and port_str.isdigit()):
+            return None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        return (host_part.lower(), port)
+
+    return (value.lower(), None)
+
+
+def is_valid_host_header(raw_host: str | None, *, client_host: str | None = None) -> bool:
+    """Validate HTTP/WS `Host` header against DNS-rebinding attacks.
+
+    Allows `127.0.0.1`, `localhost`, `[::1]`/`::1`, and allows `testserver`/`testclient`
+    ONLY when the ASGI client address is Starlette's in-process `"testclient"`.
+    """
+    parsed = parse_host_header(raw_host)
+    if parsed is None:
+        return False
+    hostname, _port = parsed
+    if hostname in ALLOWED_HOST_HEADER_NAMES:
+        return True
+    if (client_host or "").lower() == "testclient" and hostname in TESTCLIENT_HOST_HEADER_NAMES:
+        return True
+    return False
+
+
+def is_valid_ws_origin(raw_origin: str | None, *, client_host: str | None = None) -> bool:
+    """Validate optional WebSocket `Origin` header (when present, must be local loopback)."""
+    if raw_origin is None:
+        return True
+    value = raw_origin.strip()
+    if not value or value.lower() == "null":
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ch in ",@" for ch in value):
+        return False
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return False
+    return is_valid_host_header(parts.netloc, client_host=client_host)
+
+
 def extract_bearer_or_header(
     request: Request,
     *,
@@ -69,13 +161,15 @@ def extract_bearer_or_header(
 
 
 def require_god(request: Request) -> AppContext:
-    """Enforce dual check for all God endpoints: loopback origin (127.0.0.1/::1) + god_token."""
+    """Enforce dual check for all God endpoints: loopback origin + valid Host + god_token."""
     ctx = get_ctx(request)
     client_host = request.client.host if request.client else None
     if not is_loopback_host(client_host):
         raise ForbiddenSeatError(
             f"God endpoints are restricted to local loopback (127.0.0.1); got '{client_host}'."
         )
+    if not is_valid_host_header(request.headers.get("host"), client_host=client_host):
+        raise ForbiddenSeatError("God endpoints reject non-loopback Host headers.")
 
     token = extract_bearer_or_header(request, header_name="x-god-token", allow_query_param=True)
     if not token:
@@ -131,8 +225,16 @@ def format_seat_prompt_bundle(
 
 
 def resolve_request_base_url(request: Request, settings: Settings) -> str:
-    """Derive actual local base_url from incoming request host/port (supports auto-probed ports)."""
-    host = request.url.hostname or settings.host
-    port = request.url.port or settings.port
+    """Derive actual local loopback base_url from validated incoming Host/port."""
+    client_host = request.client.host if request.client else None
+    raw_host = request.headers.get("host")
     scheme = request.url.scheme or "http"
-    return f"{scheme}://{host}:{port}"
+    parsed = parse_host_header(raw_host)
+    if parsed is not None and is_valid_host_header(raw_host, client_host=client_host):
+        hostname, port_from_hdr = parsed
+        port = port_from_hdr or request.url.port or settings.port
+    else:
+        hostname = settings.host
+        port = settings.port
+    host_fmt = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    return f"{scheme}://{host_fmt}:{port}"

@@ -20,6 +20,7 @@ export function ImpostorComposer(props: ComposerProps) {
   if (spec.action_type === "action_turn") body = <TurnForm spec={spec} {...props} />;
   else if (spec.action_type === "meeting_vote") body = <VoteForm spec={spec} {...props} />;
   else if (spec.action_type === "meeting_speech" || spec.action_type === "last_words") body = <SpeechForm spec={spec} {...props} />;
+  else if (spec.action_type === "post_game_chat") body = <AfterPartyForm spec={spec} {...props} />;
   else body = <GenericComposer {...props} legalActions={[spec]} labels={LABELS} />;
 
   return (
@@ -251,6 +252,31 @@ function SpeechForm({ spec, seats, submitting, error, onSubmit }: ComposerProps 
       <ErrorLine error={error} />
       <Btn variant="primary" style={{ height: 44 }} disabled={submitting || !text.trim()} onClick={() => onSubmit(spec.action_type, { public_speech: text.trim(), ...(tgt ? { challenge_target: tgt } : {}) }, thought.trim() || undefined)}>
         {submitting ? "提交中…" : "发言"}
+      </Btn>
+    </div>
+  );
+}
+
+function AfterPartyForm({ spec, submitting, error, onSubmit }: ComposerProps & { spec: ActionSpec }) {
+  const max = (spec.params_schema.properties?.comment?.maxLength as number) ?? 180;
+  const [text, setText] = useState("");
+  return (
+    <div className="col" style={{ gap: 14 }}>
+      <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+        {spec.description}
+      </div>
+      <div className="field">
+        <div className="field-label">
+          赛后感言 <span className="hint">所有人都能看到，身份已经全部公开</span>
+        </div>
+        <textarea className="textarea" rows={4} maxLength={max} value={text} onChange={(e) => setText(e.target.value)} placeholder="复盘、锐评、吐槽刚才的操作…" />
+        <div className="counter num">
+          {text.length}/{max}
+        </div>
+      </div>
+      <ErrorLine error={error} />
+      <Btn variant="primary" style={{ height: 44 }} disabled={submitting || !text.trim()} onClick={() => onSubmit("post_game_chat", { comment: text.trim().slice(0, max) })}>
+        {submitting ? "提交中…" : "发送赛后感言"}
       </Btn>
     </div>
   );

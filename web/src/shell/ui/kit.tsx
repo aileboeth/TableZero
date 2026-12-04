@@ -221,6 +221,17 @@ export function Avatar({
   );
 }
 
+/** three animated bars: "this seat is being read aloud right now" */
+export function SpeakingWave({ color, title = "正在播报" }: { color?: string; title?: string }) {
+  return (
+    <span className="tz-wave" style={{ color: color ?? "var(--accent)" }} title={title} aria-label={title}>
+      <i />
+      <i />
+      <i />
+    </span>
+  );
+}
+
 /* ─────────────── Copy block ─────────────── */
 export function CopyBlock({ text, label, compact }: { text: string; label?: string; compact?: boolean }) {
   const toast = useToast();

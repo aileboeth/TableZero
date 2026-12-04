@@ -2,7 +2,7 @@ import { motion } from "motion/react";
 import type { ViewProjection } from "../../shell/api/types";
 import type { StagePlugin } from "../../shell/stage/registry";
 import { ImpostorComposer } from "./Composer";
-import { GAME_ID, LABELS, ROLE, eventStyle, isDead, seatMeta, seatRole } from "./labels";
+import { GAME_ID, LABELS, ROLE, eventCue, eventStyle, isDead, seatMeta, seatRole } from "./labels";
 import { H, ROOMS, ShipOutline, W } from "./ShipMap";
 import { ImpostorStage } from "./Stage";
 
@@ -48,10 +48,13 @@ export const spaceImpostorStage: StagePlugin = {
   seatTags: tags,
   seatMeta,
   // meetings pair each speech with its inner thought on the board itself
-  muteDanmaku: (view) => !!view?.public_board?.meeting_public && /meeting|last_words/.test(view?.phase_id ?? ""),
+  muteDanmaku: (view) => (!!view?.public_board?.meeting_public && /meeting|last_words/.test(view?.phase_id ?? "")) || view?.phase_id === "post_game_chat",
   seatFaction: (view, sid) => view?.private_state?.all_seats?.[sid]?.faction ?? view?.public_board?.final_roles?.[sid]?.faction,
   seatOut: (view, sid) => isDead(view, sid),
   eventStyle,
+  eventCue,
+  // live-show defaults: blackout freezes personal tasks (no 3-round task rush) + after-party chat
+  setupDefaults: { blackout_blocks_tasks: true, enable_post_game_chat: true },
   labels: LABELS,
   tagline: "7 房间飞船跑图 · 管道 · 监控红灯 · 关灯与熔毁。谁在撒谎，上帝都看得见。",
   Emblem,

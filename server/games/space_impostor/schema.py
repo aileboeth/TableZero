@@ -14,6 +14,7 @@ ImpostorActionType = Literal[
     "meeting_speech",
     "meeting_vote",
     "last_words",
+    "post_game_chat",
 ]
 
 SabotageType = Literal["lights_out", "reactor_meltdown"]
@@ -22,6 +23,7 @@ MAX_WHISPER_CHARS = 80
 MAX_IMPOSTOR_CHAT_CHARS = 80
 MAX_PUBLIC_SPEECH_CHARS = 350
 MAX_LAST_WORDS_CHARS = 150
+MAX_POST_GAME_COMMENT_CHARS = 280
 
 
 # ============================================================================
@@ -243,6 +245,8 @@ class SpaceImpostorConfig(BaseModel):
     reactor_countdown_rounds: int = Field(default=3, ge=2, le=6)
     max_action_rounds: int = Field(default=18, ge=4, le=40)
     max_round_crew_win_ratio: float = Field(default=0.75, ge=0.0, le=1.0)
+    blackout_blocks_tasks: bool = False
+    enable_post_game_chat: bool = False
     # Optional deterministic override (primarily for tests / custom scenarios)
     role_assignments: dict[str, str] | None = None
 
@@ -325,6 +329,10 @@ def build_config_json_schema() -> dict[str, Any]:
     if "preset" in props:
         props["preset"]["enum"] = list(PRESET_DEFINITIONS.keys())
         props["preset"]["title"] = "平衡预设模板"
+    if "blackout_blocks_tasks" in props:
+        props["blackout_blocks_tasks"]["title"] = "关灯期间冻结普通任务（需先去电力室修灯）"
+    if "enable_post_game_chat" in props:
+        props["enable_post_game_chat"]["title"] = "赛后全员亮底牌茶话会（含阵亡者复盘吐槽）"
     return schema
 
 
@@ -386,6 +394,12 @@ class LastWordsPayload(BaseModel):
     public_speech: str
 
 
+class PostGameChatPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    comment: str
+
+
 # ============================================================================
 # Typed View Projection Models (03 §2.2 — Strictly Pure, No mental_model/pending_actions)
 # ============================================================================
@@ -438,6 +452,7 @@ class ImpostorPublicBoard(BaseModel):
     meeting_public: dict[str, Any] | None = None
     final_roles: dict[str, dict[str, str]] | None = None
     outcome: dict[str, Any] | None = None
+    post_game_comments: list[dict[str, Any]] | None = None
 
 
 class ImpostorPlayerPrivateState(BaseModel):
@@ -504,12 +519,14 @@ __all__ = [
     "LastWordsPayload",
     "MAX_IMPOSTOR_CHAT_CHARS",
     "MAX_LAST_WORDS_CHARS",
+    "MAX_POST_GAME_COMMENT_CHARS",
     "MAX_PUBLIC_SPEECH_CHARS",
     "MAX_WHISPER_CHARS",
     "MENTAL_MODEL_SCHEMA",
     "MeetingSpeechPayload",
     "MeetingVotePayload",
     "PRESET_DEFINITIONS",
+    "PostGameChatPayload",
     "ROOM_IDS",
     "SabotageType",
     "SpaceImpostorConfig",

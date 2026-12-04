@@ -1,7 +1,7 @@
 // REST client. Base URL resolution:
 //  - single-port (served by server/app.py): same origin, god token injected into window.
 //  - dev (vite :5173): same origin via vite proxy; token from /api/v1/bootstrap.
-//  - override with ?api=http://127.0.0.1:8766 (stored in localStorage).
+//  - ephemeral loopback override via ?api=http://127.0.0.1:8766 (never persisted to storage).
 
 declare global {
   interface Window {
@@ -9,17 +9,34 @@ declare global {
   }
 }
 
-const API_KEY = "tz.apiBase";
-
-function resolveBase(): string {
-  const q = new URLSearchParams(location.search).get("api");
-  if (q) {
-    localStorage.setItem(API_KEY, q.replace(/\/$/, ""));
-  }
-  return localStorage.getItem(API_KEY) ?? "";
+try {
+  localStorage.removeItem("tz.apiBase");
+} catch {
+  /* ignore storage access errors */
 }
 
-export const API_BASE = resolveBase();
+const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+
+export function resolveApiBase(search: string = location.search): string {
+  const q = new URLSearchParams(search).get("api");
+  if (!q) return "";
+  let url: URL;
+  try {
+    url = new URL(q);
+  } catch {
+    console.warn("[TableZero] Ignoring malformed ?api= override:", q);
+    return "";
+  }
+  const validProto = url.protocol === "http:" || url.protocol === "https:";
+  const validHost = LOOPBACK_HOSTS.includes(url.hostname.toLowerCase());
+  if (!validProto || !validHost || url.username !== "" || url.password !== "") {
+    console.warn("[TableZero] Ignoring non-loopback or invalid ?api= override:", q);
+    return "";
+  }
+  return `${url.protocol}//${url.host}`;
+}
+
+export const API_BASE = resolveApiBase();
 
 export function wsUrl(path: string): string {
   if (API_BASE) return API_BASE.replace(/^http/, "ws") + path;
@@ -99,8 +116,8 @@ export const api = {
   public<T>(method: string, path: string, body?: unknown) {
     return raw<T>(method, path, body);
   },
-  async god<T>(method: string, path: string, body?: unknown) {
-    const tok = await godToken();
+  async god<T>(method: string, path: string, body?: unknown, tokenOverride?: string) {
+    const tok = tokenOverride ?? (await godToken());
     return raw<T>(method, path, body, { "X-God-Token": tok });
   },
   seat<T>(token: string, method: string, path: string, body?: unknown) {

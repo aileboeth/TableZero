@@ -54,12 +54,47 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+_PREVIEW_FIELD_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("发言草稿", re.compile(r'"(?:public_speech|comment)"\s*:\s*"((?:[^"\\]|\\.)*)')),
+    ("内心OS", re.compile(r'"inner_thought"\s*:\s*"((?:[^"\\]|\\.)*)')),
+    ("低语", re.compile(r'"whisper"\s*:\s*"((?:[^"\\]|\\.)*)')),
+)
+
+
+def _extract_stream_preview(raw_content: str, limit: int = 240) -> str | None:
+    """Extract clean human-readable Chinese text from a partially streamed JSON response."""
+    if not raw_content:
+        return None
+    parts: list[str] = []
+    for label, pat in _PREVIEW_FIELD_RES:
+        m = pat.search(raw_content)
+        if m:
+            txt = (
+                m.group(1)
+                .replace("\\n", " ")
+                .replace('\\"', '"')
+                .replace("\\\\", "\\")
+                .strip()
+            )
+            if txt:
+                parts.append(f"[{label}] {txt}")
+    if parts:
+        joined = " · ".join(parts)
+        return joined[-limit:] if len(joined) > limit else joined
+    return None
+
+
 def _is_loopback_url(url: str) -> bool:
     try:
         host = (urlparse(url).hostname or "").lower()
     except Exception:
         return False
-    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_allowed_env_key_name(name: str) -> bool:
+    """Only allow environment/.env variable names ending with `_API_KEY`."""
+    return bool(name) and name.strip().upper().endswith("_API_KEY")
 
 
 # ============================================================================
@@ -127,9 +162,12 @@ class KeyVault:
     @staticmethod
     def _strip_ref_prefix(key_ref: str) -> tuple[str, str]:
         raw = key_ref.strip()
-        if raw.startswith("vault:"):
+        low = raw.lower()
+        if low.startswith("vault:"):
             return "vault", raw[len("vault:") :].strip()
-        if raw.startswith("env:"):
+        if low.startswith("mem:"):
+            return "vault", raw[len("mem:") :].strip()
+        if low.startswith("env:"):
             return "env", raw[len("env:") :].strip()
         return "auto", raw
 
@@ -214,26 +252,35 @@ class KeyVault:
         return None
 
     def get_key(self, key_ref: str) -> str | None:
-        """Resolve key with priority: memory KeyVault > .env.local/.env > os.environ."""
+        """Resolve key with priority: memory KeyVault > .env.local/.env > os.environ.
+
+        Environment and `.env` resolution strictly requires names ending with `_API_KEY`
+        to prevent arbitrary environment variable exfiltration.
+        """
         if not key_ref or not key_ref.strip():
             return None
-        _, name = self._strip_ref_prefix(key_ref)
+        prefix, name = self._strip_ref_prefix(key_ref)
         if not name:
+            return None
+        upper = name.upper()
+
+        if prefix == "env" and not upper.endswith("_API_KEY"):
             return None
 
         # 1. In-memory vault (exact or case-insensitive)
         if name in self._memory_keys and self._memory_keys[name]:
             return self._memory_keys[name]
-        upper = name.upper()
         if upper in self._memory_keys and self._memory_keys[upper]:
             return self._memory_keys[upper]
 
-        # 2. .env.local / .env
+        # 2 & 3. .env.local / .env / os.environ strictly restricted to *_API_KEY
+        if not upper.endswith("_API_KEY"):
+            return None
+
         from_file = self._lookup_env_files(name) or self._lookup_env_files(upper)
         if from_file:
             return from_file
 
-        # 3. Process environment variables
         from_env = os.environ.get(name) or os.environ.get(upper)
         return from_env if from_env else None
 
@@ -246,7 +293,7 @@ class KeyVault:
         # Lowest priority first, then override with higher priority
         for env_name in KNOWN_ENV_KEY_NAMES:
             val = os.environ.get(env_name)
-            if val:
+            if val and _is_allowed_env_key_name(env_name):
                 seen[env_name] = {
                     "ref": f"env:{env_name}",
                     "key_name": env_name,
@@ -255,7 +302,7 @@ class KeyVault:
                 }
 
         for k, val in self._env_file_cache.items():
-            if val and (k in KNOWN_ENV_KEY_NAMES or k.endswith("_API_KEY") or k.endswith("_KEY")):
+            if val and _is_allowed_env_key_name(k):
                 seen[k] = {
                     "ref": f"env:{k}",
                     "key_name": k,
@@ -265,7 +312,7 @@ class KeyVault:
 
         for k, val in self._memory_keys.items():
             if val:
-                ref_prefix = "env" if k.isupper() and "_" in k else "vault"
+                ref_prefix = "env" if (_is_allowed_env_key_name(k) and k.isupper()) else "vault"
                 seen[k] = {
                     "ref": f"{ref_prefix}:{k}",
                     "key_name": k,
@@ -363,12 +410,17 @@ class ApiSeatProfile(BaseModel):
         default=None,
         validation_alias=AliasChoices("api_key_ref", "api_key_env_ref", "key_ref"),
     )
-    api_key: str | None = Field(default=None, repr=False)
+    api_key: str | None = Field(
+        default=None,
+        repr=False,
+        validation_alias=AliasChoices("api_key", "inline_api_key"),
+    )
     proxy_mode: Literal["system", "custom", "direct"] = "system"
     proxy_url: str | None = None
 
     temperature: float | None = 0.7
     max_tokens: int = 2048
+    reasoning_effort: Literal["default", "none", "low", "medium", "high"] = "default"
 
     # Slow-thinker timeouts (0 = unlimited for total_turn_timeout_sec)
     ttft_timeout_sec: float = 120.0
@@ -941,13 +993,14 @@ class ApiHostedSeatAdapter:
             val = self._key_vault.get_key(ref)
             if val:
                 return val
-        # Direct env fallback if no key_vault was passed
-        raw_name = ref.split(":", 1)[1] if ":" in ref else ref
-        val = os.environ.get(raw_name)
-        if val:
-            return val
+        else:
+            raw_name = ref.split(":", 1)[1].strip() if ":" in ref else ref.strip()
+            if _is_allowed_env_key_name(raw_name):
+                val = os.environ.get(raw_name) or os.environ.get(raw_name.upper())
+                if val:
+                    return val
         # Allow keyless local OpenAI-compatible servers (Ollama / llama.cpp / local mock tests)
-        if _is_loopback_url(self.profile.resolved_base_url()):
+        if not self.profile.api_key_ref and _is_loopback_url(self.profile.resolved_base_url()):
             return "local-no-key"
         raise ArenaError(
             ErrorCode.ERR_UNAUTHORIZED,
@@ -1039,6 +1092,7 @@ class ApiHostedSeatAdapter:
                         "cached_tokens": call_res.cached_tokens,
                         "reasoning_tokens": call_res.reasoning_tokens,
                     },
+                    "reasoning_text": (call_res.reasoning_text.strip()[:12000] if call_res.reasoning_text else None),
                 }
 
                 assert self._callbacks is not None
@@ -1270,13 +1324,22 @@ class ApiHostedSeatAdapter:
         system_prompt: str,
         messages: list[dict[str, str]],
         packet: TurnPacket,
+        *,
+        skip_reasoning_params: bool = False,
     ) -> StreamCallResult:
+        eff_skip = skip_reasoning_params or getattr(self, "_reasoning_params_unsupported", False)
         if self.profile.provider == "anthropic":
-            url, headers, body = self._build_anthropic_request(api_key, base_url, system_prompt, messages)
+            url, headers, body = self._build_anthropic_request(
+                api_key, base_url, system_prompt, messages, skip_reasoning=eff_skip
+            )
         elif self.profile.provider == "gemini":
-            url, headers, body = self._build_gemini_request(api_key, base_url, system_prompt, messages)
+            url, headers, body = self._build_gemini_request(
+                api_key, base_url, system_prompt, messages, skip_reasoning=eff_skip
+            )
         else:
-            url, headers, body = self._build_openai_request(api_key, base_url, system_prompt, messages)
+            url, headers, body = self._build_openai_request(
+                api_key, base_url, system_prompt, messages, skip_reasoning=eff_skip
+            )
 
         start_mono = time.monotonic()
         last_progress_mono = start_mono
@@ -1296,7 +1359,7 @@ class ApiHostedSeatAdapter:
         async def _emit_progress(force: bool = False) -> None:
             nonlocal last_progress_mono
             now = time.monotonic()
-            if not force and (now - last_progress_mono) < 0.5:
+            if not force and (now - last_progress_mono) < 0.35:
                 return
             last_progress_mono = now
             elapsed = max(0.001, now - start_mono)
@@ -1306,6 +1369,10 @@ class ApiHostedSeatAdapter:
             self._estimated_tps = tps
             self._last_heartbeat_ms = _now_ms()
             if self._callbacks is not None:
+                cur_content = "".join(content_chunks) if content_chunks else ""
+                cur_reasoning = "".join(reasoning_chunks).strip() if reasoning_chunks else ""
+                r_prev = (cur_reasoning[-8000:] if len(cur_reasoning) > 8000 else cur_reasoning) or None
+                c_prev = _extract_stream_preview(cur_content, limit=2000)
                 await self._callbacks.on_thinking_progress(
                     ThinkingProgressEvent(
                         seat_id=self.seat_id,
@@ -1314,11 +1381,14 @@ class ApiHostedSeatAdapter:
                         elapsed_sec=round(elapsed, 2),
                         stream_chars=total_chars,
                         estimated_tps=tps,
+                        preview_text=c_prev,
+                        reasoning_preview=r_prev,
                     )
                 )
 
         await _emit_progress(force=True)
 
+        fallback_without_reasoning = False
         async with self._build_httpx_client() as client:
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code == 429 or resp.status_code >= 500:
@@ -1331,81 +1401,96 @@ class ApiHostedSeatAdapter:
                 if resp.status_code == 401 or resp.status_code == 403:
                     err_body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
                     raise ArenaError(ErrorCode.ERR_UNAUTHORIZED, f"Upstream auth failed ({resp.status_code}): {err_body}")
-                if resp.status_code >= 400:
+                if resp.status_code == 400 and not eff_skip and self.profile.reasoning_effort != "default":
+                    await resp.aread()
+                    self._reasoning_params_unsupported = True
+                    fallback_without_reasoning = True
+                elif resp.status_code >= 400:
                     err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
                     raise ArenaError(ErrorCode.ERR_UPSTREAM_TIMEOUT, f"Upstream HTTP {resp.status_code}: {err_body}")
 
-                line_iter = resp.aiter_lines()
-                while True:
-                    now = time.monotonic()
-                    elapsed = now - start_mono
-                    total_limit = self.profile.total_turn_timeout_sec
-                    remaining_total = (total_limit - elapsed) if total_limit > 0 else None
-                    if remaining_total is not None and remaining_total <= 0:
-                        raise UpstreamTimeoutError(
-                            f"Exceeded total_turn_timeout_sec ({total_limit}s) on {self.profile.model}."
+                if not fallback_without_reasoning:
+                    line_iter = resp.aiter_lines()
+                    while True:
+                        now = time.monotonic()
+                        elapsed = now - start_mono
+                        total_limit = self.profile.total_turn_timeout_sec
+                        remaining_total = (total_limit - elapsed) if total_limit > 0 else None
+                        if remaining_total is not None and remaining_total <= 0:
+                            raise UpstreamTimeoutError(
+                                f"Exceeded total_turn_timeout_sec ({total_limit}s) on {self.profile.model}."
+                            )
+
+                        step_timeout = (
+                            self.profile.stream_idle_timeout_sec
+                            if first_token_seen
+                            else self.profile.ttft_timeout_sec
                         )
+                        if remaining_total is not None:
+                            step_timeout = min(step_timeout, remaining_total)
 
-                    step_timeout = (
-                        self.profile.stream_idle_timeout_sec
-                        if first_token_seen
-                        else self.profile.ttft_timeout_sec
-                    )
-                    if remaining_total is not None:
-                        step_timeout = min(step_timeout, remaining_total)
-
-                    try:
-                        raw_line = await asyncio.wait_for(line_iter.__anext__(), timeout=max(0.05, step_timeout))
-                    except StopAsyncIteration:
-                        break
-                    except asyncio.TimeoutError:
-                        phase_name = "stream_idle_timeout_sec" if first_token_seen else "ttft_timeout_sec"
-                        raise UpstreamTimeoutError(
-                            f"Upstream {phase_name} ({step_timeout:.1f}s) exceeded on {self.profile.model}."
-                        ) from None
-
-                    line = raw_line.strip()
-                    if not line or line.startswith(":") or line.startswith("event:"):
-                        await _emit_progress(force=False)
-                        continue
-
-                    if line.startswith("data:"):
-                        data_str = line[5:].strip()
-                    else:
-                        data_str = line
-
-                    if not data_str or data_str == "[DONE]":
-                        if data_str == "[DONE]":
+                        try:
+                            raw_line = await asyncio.wait_for(line_iter.__anext__(), timeout=max(0.05, step_timeout))
+                        except StopAsyncIteration:
                             break
-                        continue
+                        except asyncio.TimeoutError:
+                            phase_name = "stream_idle_timeout_sec" if first_token_seen else "ttft_timeout_sec"
+                            raise UpstreamTimeoutError(
+                                f"Upstream {phase_name} ({step_timeout:.1f}s) exceeded on {self.profile.model}."
+                            ) from None
 
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
+                        line = raw_line.strip()
+                        if not line or line.startswith(":") or line.startswith("event:"):
+                            await _emit_progress(force=False)
+                            continue
 
-                    if not isinstance(chunk, dict):
-                        continue
+                        if line.startswith("data:"):
+                            data_str = line[5:].strip()
+                        else:
+                            data_str = line
 
-                    c_delta, r_delta, usage_update = self._extract_stream_chunk(chunk)
-                    if r_delta:
-                        first_token_seen = True
-                        self._stream_stage = "reasoning"
-                        reasoning_chunks.append(r_delta)
-                        total_chars += len(r_delta)
-                    if c_delta:
-                        first_token_seen = True
-                        self._stream_stage = "generating"
-                        content_chunks.append(c_delta)
-                        total_chars += len(c_delta)
+                        if not data_str or data_str == "[DONE]":
+                            if data_str == "[DONE]":
+                                break
+                            continue
 
-                    if usage_update:
-                        prompt_tokens = usage_update.get("prompt_tokens", prompt_tokens)
-                        completion_tokens = usage_update.get("completion_tokens", completion_tokens)
-                        cached_tokens = usage_update.get("cached_tokens", cached_tokens)
-                        reasoning_tokens = usage_update.get("reasoning_tokens", reasoning_tokens)
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
 
-                    await _emit_progress(force=False)
+                        if not isinstance(chunk, dict):
+                            continue
+
+                        c_delta, r_delta, usage_update = self._extract_stream_chunk(chunk)
+                        if r_delta:
+                            first_token_seen = True
+                            self._stream_stage = "reasoning"
+                            reasoning_chunks.append(r_delta)
+                            total_chars += len(r_delta)
+                        if c_delta:
+                            first_token_seen = True
+                            self._stream_stage = "generating"
+                            content_chunks.append(c_delta)
+                            total_chars += len(c_delta)
+
+                        if usage_update:
+                            prompt_tokens = usage_update.get("prompt_tokens", prompt_tokens)
+                            completion_tokens = usage_update.get("completion_tokens", completion_tokens)
+                            cached_tokens = usage_update.get("cached_tokens", cached_tokens)
+                            reasoning_tokens = usage_update.get("reasoning_tokens", reasoning_tokens)
+
+                        await _emit_progress(force=False)
+
+        if fallback_without_reasoning:
+            return await self._stream_once(
+                api_key,
+                base_url,
+                system_prompt,
+                messages,
+                packet,
+                skip_reasoning_params=True,
+            )
 
         await _emit_progress(force=True)
 
@@ -1438,6 +1523,8 @@ class ApiHostedSeatAdapter:
         base_url: str,
         system_prompt: str,
         messages: list[dict[str, str]],
+        *,
+        skip_reasoning: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
         headers = {
@@ -1446,18 +1533,47 @@ class ApiHostedSeatAdapter:
             "Accept": "text/event-stream",
             **self.profile.extra_headers,
         }
+        effort = "default" if skip_reasoning else self.profile.reasoning_effort
+        eff_max_tokens = self.profile.max_tokens
+        if effort == "low":
+            eff_max_tokens = max(eff_max_tokens, 3072)
+        elif effort == "medium":
+            eff_max_tokens = max(eff_max_tokens, 6144)
+        elif effort == "high":
+            eff_max_tokens = max(eff_max_tokens, 16384)
+
         wire_messages = [{"role": "system", "content": system_prompt}, *messages]
         body: dict[str, Any] = {
             "model": self.profile.model,
             "messages": wire_messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "max_tokens": self.profile.max_tokens,
+            "max_tokens": eff_max_tokens,
         }
         if self.profile.temperature is not None:
             body["temperature"] = self.profile.temperature
         if self.profile.use_json_mode:
             body["response_format"] = {"type": "json_object"}
+
+        if effort != "default":
+            low_url = base_url.lower()
+            low_model = self.profile.model.lower()
+            is_dashscope = "dashscope.aliyuncs.com" in low_url
+            if is_dashscope or ("qwen" in low_model and effort == "none"):
+                if effort == "none":
+                    body["enable_thinking"] = False
+                else:
+                    budgets = {"low": 1024, "medium": 4096, "high": 16384}
+                    body["enable_thinking"] = True
+                    body["thinking_budget"] = budgets[effort]
+            elif effort == "none":
+                body["reasoning_effort"] = "minimal"
+            else:
+                body["reasoning_effort"] = effort
+                # o-series models reject non-1.0 temperature when reasoning_effort is set
+                if low_model.startswith(("o1", "o3", "o4")):
+                    body.pop("temperature", None)
+
         if self.profile.extra_body:
             body.update(self.profile.extra_body)
         return url, headers, body
@@ -1468,6 +1584,8 @@ class ApiHostedSeatAdapter:
         base_url: str,
         system_prompt: str,
         messages: list[dict[str, str]],
+        *,
+        skip_reasoning: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         url = base_url if base_url.endswith("/v1/messages") else f"{base_url}/v1/messages"
         headers = {
@@ -1498,9 +1616,18 @@ class ApiHostedSeatAdapter:
             else:
                 wire_messages.append({"role": msg["role"], "content": msg["content"]})
 
+        effort = "default" if skip_reasoning else self.profile.reasoning_effort
+        eff_max_tokens = self.profile.max_tokens
+        thinking_cfg: dict[str, Any] | None = None
+        if effort in ("low", "medium", "high"):
+            budgets = {"low": 1536, "medium": 4096, "high": 12000}
+            budget = budgets[effort]
+            thinking_cfg = {"type": "enabled", "budget_tokens": budget}
+            eff_max_tokens = max(eff_max_tokens, budget + 2048)
+
         body: dict[str, Any] = {
             "model": self.profile.model,
-            "max_tokens": self.profile.max_tokens,
+            "max_tokens": eff_max_tokens,
             "stream": True,
             "system": [
                 {
@@ -1511,7 +1638,9 @@ class ApiHostedSeatAdapter:
             ],
             "messages": wire_messages,
         }
-        if self.profile.temperature is not None:
+        if thinking_cfg is not None:
+            body["thinking"] = thinking_cfg
+        elif self.profile.temperature is not None:
             body["temperature"] = self.profile.temperature
         if self.profile.extra_body:
             body.update(self.profile.extra_body)
@@ -1523,6 +1652,8 @@ class ApiHostedSeatAdapter:
         base_url: str,
         system_prompt: str,
         messages: list[dict[str, str]],
+        *,
+        skip_reasoning: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         if ":streamGenerateContent" in base_url:
             url = base_url
@@ -1539,11 +1670,21 @@ class ApiHostedSeatAdapter:
             g_role = "model" if msg["role"] == "assistant" else "user"
             contents.append({"role": g_role, "parts": [{"text": msg["content"]}]})
 
-        gen_cfg: dict[str, Any] = {"maxOutputTokens": self.profile.max_tokens}
+        effort = "default" if skip_reasoning else self.profile.reasoning_effort
+        eff_max_tokens = self.profile.max_tokens
+        if effort == "medium":
+            eff_max_tokens = max(eff_max_tokens, 6144)
+        elif effort == "high":
+            eff_max_tokens = max(eff_max_tokens, 16384)
+
+        gen_cfg: dict[str, Any] = {"maxOutputTokens": eff_max_tokens}
         if self.profile.temperature is not None:
             gen_cfg["temperature"] = self.profile.temperature
         if self.profile.use_json_mode:
             gen_cfg["responseMimeType"] = "application/json"
+        if effort != "default":
+            budgets = {"none": 0, "low": 1024, "medium": 4096, "high": 16384}
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": budgets[effort]}
 
         body: dict[str, Any] = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
@@ -1680,3 +1821,269 @@ def _parse_retry_after(header_val: str | None) -> float | None:
         return max(0.5, min(val, 30.0))
     except ValueError:
         return None
+
+
+_NON_CHAT_MODEL_SUBSTRINGS: tuple[str, ...] = (
+    "embedding",
+    "text-embedding",
+    "whisper",
+    "tts",
+    "dall-e",
+    "moderation",
+    "omni-moderation",
+    "rerank",
+    "babbage",
+    "davinci",
+    "imagen",
+    "veo-",
+    "aqa",
+)
+
+
+def _is_probable_chat_model(model_id: str) -> bool:
+    low = model_id.lower().strip()
+    if not low:
+        return False
+    return not any(tok in low for tok in _NON_CHAT_MODEL_SUBSTRINGS)
+
+
+_OFFICIAL_PROVIDER_BASE_URLS: dict[str, frozenset[str]] = {
+    "openai_compatible": frozenset({"https://api.openai.com", "https://api.openai.com/v1"}),
+    "anthropic": frozenset({"https://api.anthropic.com", "https://api.anthropic.com/v1"}),
+    "gemini": frozenset(
+        {
+            "https://generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com/v1beta",
+        }
+    ),
+}
+
+
+async def discover_provider_models(
+    *,
+    provider: Literal["openai_compatible", "anthropic", "gemini"] = "openai_compatible",
+    base_url: str | None = None,
+    api_key_ref: str | None = None,
+    inline_api_key: str | None = None,
+    proxy_mode: Literal["system", "custom", "direct"] = "system",
+    include_all: bool = False,
+    key_vault: KeyVault | None = None,
+    settings: Settings | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Query an upstream provider's /models endpoint and return clean selectable model IDs."""
+    # Strip accidental trailing endpoint suffixes if user pasted full chat URL
+    cleaned_base = (base_url or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/v1/messages", "/messages"):
+        if cleaned_base.lower().endswith(suffix):
+            cleaned_base = cleaned_base[: -len(suffix)].rstrip("/")
+
+    explicit_ref = (api_key_ref or "").strip() or None
+    explicit_inline = (inline_api_key or "").strip() or None
+
+    profile = ApiSeatProfile(
+        provider=provider,
+        model="gpt-4o",
+        base_url=cleaned_base or None,
+        api_key_ref=explicit_ref,
+        api_key=explicit_inline,
+        proxy_mode=proxy_mode,
+    )
+    resolved_base = profile.resolved_base_url()
+    official_bases = _OFFICIAL_PROVIDER_BASE_URLS.get(provider, frozenset())
+    is_custom_base = bool(cleaned_base) and cleaned_base.lower() not in official_bases
+
+    # Strict key selection: never guess keys from URL substrings or sole-vault-key fallback
+    resolved_key: str | None = None
+    if explicit_inline:
+        resolved_key = explicit_inline
+    elif explicit_ref:
+        if key_vault is not None:
+            resolved_key = key_vault.get_key(explicit_ref)
+        else:
+            _, raw_name = KeyVault._strip_ref_prefix(explicit_ref)
+            if _is_allowed_env_key_name(raw_name):
+                resolved_key = os.environ.get(raw_name) or os.environ.get(raw_name.upper())
+        if not resolved_key:
+            raise ArenaError(
+                ErrorCode.ERR_UNAUTHORIZED,
+                f"所选密钥引用 '{explicit_ref}' 未找到或不受支持（环境变量引用必须以 _API_KEY 结尾）。",
+            )
+    elif not is_custom_base:
+        default_ref = profile.resolved_api_key_ref()
+        if key_vault is not None:
+            resolved_key = key_vault.get_key(default_ref)
+        else:
+            _, raw_name = KeyVault._strip_ref_prefix(default_ref)
+            if _is_allowed_env_key_name(raw_name):
+                resolved_key = os.environ.get(raw_name) or os.environ.get(raw_name.upper())
+    else:
+        if _is_loopback_url(resolved_base):
+            resolved_key = "local-no-key"
+        else:
+            raise ArenaError(
+                ErrorCode.ERR_UNAUTHORIZED,
+                "使用自定义 Base URL 获取模型列表时，必须显式选择密钥或直接粘贴 API Key。",
+            )
+
+    if not resolved_key:
+        if _is_loopback_url(resolved_base):
+            resolved_key = "local-no-key"
+        else:
+            raise ArenaError(
+                ErrorCode.ERR_UNAUTHORIZED,
+                "未找到可用 API Key（请先在「密钥库」存入、下拉选择密钥，或直接粘贴 Key）。",
+            )
+
+    # Build httpx client honoring UPSTREAM_PROXY & loopback direct bypass
+    eff_mode = proxy_mode
+    if _is_loopback_url(resolved_base) and eff_mode != "custom":
+        eff_mode = "direct"
+
+    client_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0),
+    }
+    if http_transport is not None:
+        client_kwargs["transport"] = http_transport
+    if eff_mode == "direct":
+        client_kwargs["trust_env"] = False
+    elif eff_mode == "custom":
+        client_kwargs["trust_env"] = False
+        if settings and settings.upstream_proxy:
+            client_kwargs["proxy"] = settings.upstream_proxy
+    else:
+        if settings and settings.upstream_proxy:
+            client_kwargs["trust_env"] = False
+            client_kwargs["proxy"] = settings.upstream_proxy
+        else:
+            client_kwargs["trust_env"] = True
+
+    raw_models: list[dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            if provider == "gemini":
+                root = resolved_base[:-7] if resolved_base.endswith("/v1beta") else resolved_base
+                url = f"{root}/v1beta/models?pageSize=100"
+                resp = await client.get(url, headers={"x-goog-api-key": resolved_key})
+                if resp.status_code in (401, 403):
+                    raise ArenaError(ErrorCode.ERR_UNAUTHORIZED, f"Gemini 密钥鉴权失败 ({resp.status_code})。")
+                if resp.status_code >= 400:
+                    raise ArenaError(ErrorCode.ERR_UPSTREAM_TIMEOUT, f"获取 Gemini 模型列表失败 ({resp.status_code})。")
+                data = resp.json()
+                for m in data.get("models", []):
+                    if not isinstance(m, dict):
+                        continue
+                    methods = m.get("supportedGenerationMethods")
+                    if isinstance(methods, list) and "generateContent" not in methods:
+                        continue
+                    mid = str(m.get("name", "")).removeprefix("models/").strip()
+                    if mid:
+                        raw_models.append(
+                            {
+                                "id": mid,
+                                "label": str(m.get("displayName") or mid),
+                                "owned_by": "google",
+                                "created": 0,
+                            }
+                        )
+            elif provider == "anthropic":
+                url = f"{resolved_base}/models" if resolved_base.endswith("/v1") else f"{resolved_base}/v1/models"
+                resp = await client.get(
+                    url,
+                    headers={
+                        "x-api-key": resolved_key,
+                        "anthropic-version": "2023-06-01",
+                    },
+                )
+                if resp.status_code in (401, 403):
+                    raise ArenaError(ErrorCode.ERR_UNAUTHORIZED, f"Anthropic 密钥鉴权失败 ({resp.status_code})。")
+                if resp.status_code >= 400:
+                    raise ArenaError(ErrorCode.ERR_UPSTREAM_TIMEOUT, f"获取 Anthropic 模型列表失败 ({resp.status_code})。")
+                data = resp.json()
+                items = data.get("data") if isinstance(data, dict) else []
+                for m in items or []:
+                    if isinstance(m, dict) and m.get("id"):
+                        mid = str(m["id"]).strip()
+                        raw_models.append(
+                            {
+                                "id": mid,
+                                "label": str(m.get("display_name") or mid),
+                                "owned_by": "anthropic",
+                                "created": 0,
+                            }
+                        )
+            else:
+                candidate_urls = [f"{resolved_base}/models"]
+                if not resolved_base.endswith("/v1"):
+                    candidate_urls.append(f"{resolved_base}/v1/models")
+                resp = None
+                for idx, u in enumerate(candidate_urls):
+                    resp = await client.get(u, headers={"Authorization": f"Bearer {resolved_key}"})
+                    if resp.status_code == 404 and idx + 1 < len(candidate_urls):
+                        continue
+                    break
+                assert resp is not None
+                if resp.status_code in (401, 403):
+                    raise ArenaError(ErrorCode.ERR_UNAUTHORIZED, f"API 密钥鉴权失败 ({resp.status_code})。")
+                if resp.status_code >= 400:
+                    raise ArenaError(
+                        ErrorCode.ERR_UPSTREAM_TIMEOUT,
+                        f"从 {resolved_base} 获取模型列表失败 (HTTP {resp.status_code})。",
+                    )
+                data = resp.json()
+                items: list[Any] = []
+                if isinstance(data, dict):
+                    items = data.get("data") or data.get("models") or []
+                elif isinstance(data, list):
+                    items = data
+                for m in items:
+                    if isinstance(m, str) and m.strip():
+                        raw_models.append({"id": m.strip(), "label": m.strip(), "owned_by": "", "created": 0})
+                    elif isinstance(m, dict):
+                        mid = str(m.get("id") or m.get("name") or "").removeprefix("models/").strip()
+                        if mid:
+                            created_val = m.get("created")
+                            created_int = int(created_val) if isinstance(created_val, (int, float)) else 0
+                            raw_models.append(
+                                {
+                                    "id": mid,
+                                    "label": str(m.get("display_name") or m.get("name") or mid),
+                                    "owned_by": str(m.get("owned_by") or ""),
+                                    "created": created_int,
+                                }
+                            )
+    except ArenaError:
+        raise
+    except httpx.HTTPError as exc:
+        raise ArenaError(
+            ErrorCode.ERR_UPSTREAM_TIMEOUT,
+            f"连接模型服务商失败 ({resolved_base})：{exc}",
+        ) from exc
+
+    # Deduplicate and filter out obvious embedding/audio/image models unless include_all
+    seen_ids: set[str] = set()
+    filtered: list[dict[str, Any]] = []
+    all_dedup: list[dict[str, Any]] = []
+    for item in raw_models:
+        mid = item["id"]
+        if mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        all_dedup.append(item)
+        if include_all or _is_probable_chat_model(mid):
+            filtered.append(item)
+
+    # If filtering removed everything (unusual custom naming), keep all
+    final_list = filtered if filtered else all_dedup
+    final_list.sort(key=lambda x: (-int(x.get("created") or 0), str(x["id"]).lower()))
+    clean_models = [
+        {"id": m["id"], "label": m["label"], "owned_by": m["owned_by"]}
+        for m in final_list
+    ]
+    return {
+        "ok": True,
+        "provider": provider,
+        "base_url": resolved_base,
+        "count": len(clean_models),
+        "models": clean_models,
+    }

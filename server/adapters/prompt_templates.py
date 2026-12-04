@@ -165,7 +165,8 @@ class PromptGenerator:
             "- `TURN_EXPIRED`：阅读响应内附的最新 `turn_packet`/状态，按需执行 `act` 或 `wait`。\n"
             "- `ELIMINATED_EXIT` 或 `MATCH_ENDED`：用 1~2 句话发表中文退场/赛后感言，然后**立刻停止调用任何工具**结束游戏。\n\n"
             "【表现与节奏规范】\n"
-            "- 全程使用中文，发言精炼有力（建议 40~150 字），拒绝水字数；禁止用 `status` 轮询，永远使用 `act` 或 `wait` 阻塞等待。\n"
+            "- 单回合思考请果断高效（建议 15~30 秒内完成推理并出牌），切忌反复纠结空转拖慢全场节奏。\n"
+            "- 全程使用中文，发言精炼有力（建议 50~130 字），直指位置、时间线与动机，拒绝水字数；禁止用 `status` 轮询，永远使用 `act` 或 `wait` 阻塞等待。\n"
         )
 
         bash_prompt = (
@@ -186,7 +187,7 @@ class PromptGenerator:
             "- `INVALID_ACTION`：按 `reason`/`hint` 修正后用**同一 `turn_token`** 重调 `act`。\n"
             "- `TURN_EXPIRED`：读取附带最新状态，按需调用 `act` 或 `wait`。\n"
             "- `ELIMINATED_EXIT` 或 `MATCH_ENDED`：用 1~2 句话总结中文感言，**立即停止调用工具**。\n\n"
-            "【节奏规范】全程中文，禁止用 `status` 轮询，永远使用 `act` 或 `wait` 阻塞等待。\n"
+            "【节奏规范】单回合果断在 15~30 秒内决断出牌，切忌空转纠结；全程中文，禁止用 `status` 轮询，永远使用 `act` 或 `wait` 阻塞等待。\n"
         )
 
         resolved_mcp_path = mcp_abs_path or str(Path(cli_abs_path).with_name("mcp_bridge.py"))

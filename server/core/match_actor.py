@@ -99,6 +99,10 @@ def _now_ms() -> int:
 class MatchActor:
     """Authoritative runtime coordinator for a single TableZero match."""
 
+    MAX_IN_MEMORY_THOUGHTS: int = 400
+    MAX_FULL_REASONING_THOUGHTS: int = 20
+    OLDER_REASONING_PREVIEW_CHARS: int = 200
+
     def __init__(
         self,
         *,
@@ -319,69 +323,71 @@ class MatchActor:
 
     async def start_match(self) -> Match:
         post_lock: list[PostLockFn] = []
-        async with self._lock:
-            if self.match.status != MatchStatus.LOBBY:
-                raise MatchNotRunningError(
-                    self.match.status.value,
-                    f"Cannot start match in status '{self.match.status.value}'.",
+        try:
+            async with self._lock:
+                if self.match.status != MatchStatus.LOBBY:
+                    raise MatchNotRunningError(
+                        self.match.status.value,
+                        f"Cannot start match in status '{self.match.status.value}'.",
+                    )
+                self.match.status = MatchStatus.RUNNING
+                self.match.started_at = utc_now()
+                self._consecutive_system_steps = 0
+                self._private_brief_cache.clear()
+
+                if not self.event_log.log_path(self.match.match_id).is_file():
+                    self.event_log.init_match_log(self.match)
+
+                start_ev = self._make_event(
+                    event_type="core.match_started",
+                    visibility=VisibilityScope(scope="public"),
+                    payload={"game_id": self.match.game_id, "seat_count": len(self.match.seats)},
+                    summary_text=f"对局《{self.match.title}》正式开始。",
                 )
-            self.match.status = MatchStatus.RUNNING
-            self.match.started_at = utc_now()
-            self._consecutive_system_steps = 0
-            self._private_brief_cache.clear()
+                self._append_and_queue_events([start_ev], post_lock)
 
-            if not self.event_log.log_path(self.match.match_id).is_file():
-                self.event_log.init_match_log(self.match)
+                ctx = self._make_ctx(round_no=0, turn_seq=0)
+                init_res = self.plugin.init_state(self._seat_briefs(), copy.deepcopy(self.match.config), ctx)
+                self.game_state = init_res.state
+                init_round = init_res.next_phase.round_no if init_res.next_phase else 1
+                init_phase_id = init_res.next_phase.phase_id if init_res.next_phase else "setup"
+                init_phase_label = init_res.next_phase.phase_label if init_res.next_phase else "Setup"
 
-            start_ev = self._make_event(
-                event_type="core.match_started",
-                visibility=VisibilityScope(scope="public"),
-                payload={"game_id": self.match.game_id, "seat_count": len(self.match.seats)},
-                summary_text=f"对局《{self.match.title}》正式开始。",
-            )
-            self._append_and_queue_events([start_ev], post_lock)
+                init_events = [
+                    self._make_event(
+                        event_type=d.event_type,
+                        visibility=d.visibility,
+                        actor_seat_id=d.actor_seat_id,
+                        payload=d.payload,
+                        summary_text=d.summary_text,
+                        round_no=init_round,
+                        phase_id=init_phase_id,
+                    )
+                    for d in init_res.events
+                ]
+                self._append_and_queue_events(init_events, post_lock)
 
-            ctx = self._make_ctx(round_no=0, turn_seq=0)
-            init_res = self.plugin.init_state(self._seat_briefs(), copy.deepcopy(self.match.config), ctx)
-            self.game_state = init_res.state
-            init_round = init_res.next_phase.round_no if init_res.next_phase else 1
-            init_phase_id = init_res.next_phase.phase_id if init_res.next_phase else "setup"
-            init_phase_label = init_res.next_phase.phase_label if init_res.next_phase else "Setup"
+                if init_res.outcome is not None:
+                    await self._finish_match_locked(init_res.outcome, post_lock)
+                else:
+                    await self._advance_and_open_window_locked(
+                        round_no=init_round,
+                        phase_id=init_phase_id,
+                        phase_label=init_phase_label,
+                        post_lock=post_lock,
+                    )
 
-            init_events = [
-                self._make_event(
-                    event_type=d.event_type,
-                    visibility=d.visibility,
-                    actor_seat_id=d.actor_seat_id,
-                    payload=d.payload,
-                    summary_text=d.summary_text,
-                    round_no=init_round,
-                    phase_id=init_phase_id,
-                )
-                for d in init_res.events
-            ]
-            self._append_and_queue_events(init_events, post_lock)
+                # Record role_brief_seq so private_role_card stays active until explicitly ACKed
+                brief_seq = max(1, self.match.event_seq)
+                for seat in self.match.seats:
+                    if seat.role_brief_seq == 0:
+                        seat.role_brief_seq = brief_seq
 
-            if init_res.outcome is not None:
-                await self._finish_match_locked(init_res.outcome, post_lock)
-            else:
-                await self._advance_and_open_window_locked(
-                    round_no=init_round,
-                    phase_id=init_phase_id,
-                    phase_label=init_phase_label,
-                    post_lock=post_lock,
-                )
-
-            # Record role_brief_seq so private_role_card stays active until explicitly ACKed
-            brief_seq = max(1, self.match.event_seq)
-            for seat in self.match.seats:
-                if seat.role_brief_seq == 0:
-                    seat.role_brief_seq = brief_seq
-
-            await self.store.save_match(self.match)
-            self._queue_match_state_changed(post_lock, reason="match_started")
-
-        await self._flush_post_lock(post_lock)
+                await self.store.save_match(self.match)
+                self._queue_match_state_changed(post_lock, reason="match_started")
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
         return self.match
 
     async def restore_from_storage(self) -> bool:
@@ -405,6 +411,13 @@ class MatchActor:
                         seat.role_brief_seq = 1
                     if seat.seat_id in self.exited_seats:
                         seat.presence_state = SeatPresenceState.ELIMINATED
+                    elif self.match.status in (MatchStatus.FINISHED, MatchStatus.ABORTED):
+                        if (
+                            seat.stats.actions_submitted > 0
+                            or seat.last_acked_event_seq > 0
+                            or seat.adapter_type in (AdapterType.RULE_BOT, AdapterType.API_HOSTED)
+                        ):
+                            seat.presence_state = SeatPresenceState.READY
 
             # Crash safety freeze: never auto-run timers on restart
             if self.match.status in (MatchStatus.RUNNING, MatchStatus.PAUSED):
@@ -433,7 +446,8 @@ class MatchActor:
         self.match.current_phase = snap.phase_state.model_copy(deep=True)
         if snap.active_turn_tokens:
             self.match.current_phase.active_turn_tokens = dict(snap.active_turn_tokens)
-        self.match.turn_seq = snap.turn_seq
+        if self.match.status not in (MatchStatus.FINISHED, MatchStatus.ABORTED) or self.match.turn_seq == 0:
+            self.match.turn_seq = snap.turn_seq
         self.match.event_seq = max(self.match.event_seq, snap.event_seq)
         self.pending_actions = copy.deepcopy(snap.pending_actions)
         self.match.queued_interventions = list(snap.queued_god)
@@ -449,6 +463,7 @@ class MatchActor:
                     self.mental_models[sid] = mm
             elif ev.event_type == "core.thought_recorded":
                 txt = str(ev.payload.get("inner_thought", ""))
+                r_txt = ev.payload.get("reasoning_text")
                 self.inner_thoughts.append(
                     {
                         "id": f"th_{ev.event_seq}",
@@ -459,9 +474,30 @@ class MatchActor:
                         "seat_id": ev.actor_seat_id or ev.payload.get("seat_id"),
                         "thought": txt,
                         "inner_thought": txt,
+                        "reasoning_text": str(r_txt) if r_txt else None,
                         "timestamp": ev.timestamp.isoformat(),
                     }
                 )
+        self._compact_inner_thoughts_locked()
+
+    def _compact_inner_thoughts_locked(self) -> None:
+        """Bound in-memory `inner_thoughts` count and compact older `reasoning_text`."""
+        if len(self.inner_thoughts) > self.MAX_IN_MEMORY_THOUGHTS:
+            self.inner_thoughts = self.inner_thoughts[-self.MAX_IN_MEMORY_THOUGHTS :]
+
+        cutoff = len(self.inner_thoughts) - self.MAX_FULL_REASONING_THOUGHTS
+        if cutoff <= 0:
+            return
+
+        preview_limit = self.OLDER_REASONING_PREVIEW_CHARS
+        for idx in range(cutoff):
+            entry = self.inner_thoughts[idx]
+            r_txt = entry.get("reasoning_text")
+            if isinstance(r_txt, str) and len(r_txt) > preview_limit + 1:
+                self.inner_thoughts[idx] = {
+                    **entry,
+                    "reasoning_text": f"{r_txt[:preview_limit]}…",
+                }
 
     # ------------------------------------------------------------------
     # Seat Join, Explicit ACK, Wait, & Status
@@ -686,316 +722,328 @@ class MatchActor:
         post_lock: list[PostLockFn] = []
         result: dict[str, Any] = {}
 
-        async with self._lock:
-            seat = self._require_seat(seat_id)
+        try:
+            async with self._lock:
+                seat = self._require_seat(seat_id)
 
-            if self.match.status == MatchStatus.PAUSED and not allow_while_paused:
-                raise MatchPausedError()
-            if self.match.status not in (MatchStatus.RUNNING, MatchStatus.PAUSED):
-                raise MatchNotRunningError(self.match.status.value)
+                if self.match.status == MatchStatus.PAUSED and not allow_while_paused:
+                    raise MatchPausedError()
+                if self.match.status not in (MatchStatus.RUNNING, MatchStatus.PAUSED):
+                    raise MatchNotRunningError(self.match.status.value)
 
-            # Explicit client ACK
-            if submission.ack_seq is not None:
-                await self._advance_seat_ack_locked(seat, submission.ack_seq)
+                # Explicit client ACK
+                if submission.ack_seq is not None:
+                    await self._advance_seat_ack_locked(seat, submission.ack_seq)
 
-            action_hash = canonical_action_hash(submission.action_type, submission.payload)
+                action_hash = canonical_action_hash(submission.action_type, submission.payload)
 
-            # Check persistent turn_receipts FIRST (handles retries even across restarts / phase advances!)
-            receipt = await self.store.get_turn_receipt(self.match.match_id, submission.turn_token)
-            if receipt is not None:
-                if receipt.seat_id != seat_id:
-                    raise ForbiddenSeatError(
-                        f"turn_token belongs to '{receipt.seat_id}', not '{seat_id}'."
+                # Check persistent turn_receipts FIRST (handles retries even across restarts / phase advances!)
+                receipt = await self.store.get_turn_receipt(self.match.match_id, submission.turn_token)
+                if receipt is not None:
+                    if receipt.seat_id != seat_id:
+                        raise ForbiddenSeatError(
+                            f"turn_token belongs to '{receipt.seat_id}', not '{seat_id}'."
+                        )
+                    if receipt.action_hash == action_hash:
+                        return {
+                            "accepted": True,
+                            "idempotent_replay": True,
+                            "turn_seq": receipt.turn_seq,
+                            "window_id": receipt.window_id,
+                            "cursor_seq": self.match.event_seq,
+                            "same_seat_next_turn": False,
+                            "next_turn_packet": None,
+                        }
+                    raise AlreadySubmittedError(
+                        extra={"accepted_action": receipt.response},
                     )
-                if receipt.action_hash == action_hash:
-                    return {
-                        "accepted": True,
-                        "idempotent_replay": True,
-                        "turn_seq": receipt.turn_seq,
-                        "window_id": receipt.window_id,
-                        "cursor_seq": self.match.event_seq,
-                        "same_seat_next_turn": False,
-                        "next_turn_packet": None,
-                    }
-                raise AlreadySubmittedError(
-                    extra={"accepted_action": receipt.response},
-                )
 
-            phase = self.match.current_phase
-            if phase is None:
-                raise MatchNotRunningError(self.match.status.value, "No active phase window.")
+                phase = self.match.current_phase
+                if phase is None:
+                    raise MatchNotRunningError(self.match.status.value, "No active phase window.")
 
-            active_token = phase.active_turn_tokens.get(seat_id)
-            if seat_id not in phase.policy.expected_seats:
-                if self._looks_like_stale_token(submission.turn_token):
+                active_token = phase.active_turn_tokens.get(seat_id)
+                if seat_id not in phase.policy.expected_seats:
+                    if self._looks_like_stale_token(submission.turn_token):
+                        pkt = self._build_turn_packet_locked(seat_id, since_seq=submission.ack_seq)
+                        raise StaleTurnTokenError(turn_packet=pkt.model_dump(mode="json"))
+                    raise NotYourTurnError(seat_id)
+
+                if not is_god_override and submission.turn_token != active_token:
                     pkt = self._build_turn_packet_locked(seat_id, since_seq=submission.ack_seq)
                     raise StaleTurnTokenError(turn_packet=pkt.model_dump(mode="json"))
-                raise NotYourTurnError(seat_id)
 
-            if not is_god_override and submission.turn_token != active_token:
-                pkt = self._build_turn_packet_locked(seat_id, since_seq=submission.ack_seq)
-                raise StaleTurnTokenError(turn_packet=pkt.model_dump(mode="json"))
+                effective_token = active_token or submission.turn_token
+                action_input = ActionInput(action_type=submission.action_type, payload=submission.payload)
 
-            effective_token = active_token or submission.turn_token
-            action_input = ActionInput(action_type=submission.action_type, payload=submission.payload)
-
-            # Validate action against plugin
-            val = self.plugin.validate_action(self.game_state, seat_id, action_input)
-            if not val.ok:
-                seat.stats.invalid_retries += 1
-                self._consecutive_invalid_counts[seat_id] = (
-                    self._consecutive_invalid_counts.get(seat_id, 0) + 1
-                )
-                await self.store.save_seat(self.match.match_id, seat)
-
-                limit = (
-                    self.match.limits.max_consecutive_invalid_actions_api
-                    if seat.adapter_type == AdapterType.API_HOSTED
-                    else self.match.limits.max_consecutive_invalid_actions_cli
-                )
-                if self._consecutive_invalid_counts[seat_id] >= limit and self.match.status == MatchStatus.RUNNING:
-                    await self._pause_locked(
-                        f"Seat '{seat_id}' reached {limit} consecutive invalid actions.",
-                        post_lock,
+                # Validate action against plugin
+                val = self.plugin.validate_action(self.game_state, seat_id, action_input)
+                if not val.ok:
+                    seat.stats.invalid_retries += 1
+                    self._consecutive_invalid_counts[seat_id] = (
+                        self._consecutive_invalid_counts.get(seat_id, 0) + 1
                     )
+                    await self.store.save_seat(self.match.match_id, seat)
 
-                legal_specs = [
-                    spec.model_dump(mode="json")
-                    for spec in self.plugin.get_legal_actions(self.game_state, seat_id)
-                ]
-                err_code = val.error_code or ErrorCode.ERR_ILLEGAL_GAME_MOVE.value
-                if err_code == ErrorCode.ERR_INVALID_ACTION_SCHEMA.value:
-                    raise InvalidActionSchemaError(
-                        val.reason or "Invalid action schema.",
+                    limit = (
+                        self.match.limits.max_consecutive_invalid_actions_api
+                        if seat.adapter_type == AdapterType.API_HOSTED
+                        else self.match.limits.max_consecutive_invalid_actions_cli
+                    )
+                    if self._consecutive_invalid_counts[seat_id] >= limit and self.match.status == MatchStatus.RUNNING:
+                        await self._pause_locked(
+                            f"Seat '{seat_id}' reached {limit} consecutive invalid actions.",
+                            post_lock,
+                        )
+
+                    legal_specs = [
+                        spec.model_dump(mode="json")
+                        for spec in self.plugin.get_legal_actions(self.game_state, seat_id)
+                    ]
+                    err_code = val.error_code or ErrorCode.ERR_ILLEGAL_GAME_MOVE.value
+                    if err_code == ErrorCode.ERR_INVALID_ACTION_SCHEMA.value:
+                        raise InvalidActionSchemaError(
+                            val.reason or "Invalid action schema.",
+                            hint=val.hint,
+                            legal_actions=legal_specs,
+                        )
+                    raise IllegalGameMoveError(
+                        val.reason or "Illegal game move.",
                         hint=val.hint,
                         legal_actions=legal_specs,
                     )
-                raise IllegalGameMoveError(
-                    val.reason or "Illegal game move.",
-                    hint=val.hint,
-                    legal_actions=legal_specs,
+
+                # Valid action accepted!
+                self._consecutive_invalid_counts[seat_id] = 0
+                now = utc_now()
+                elapsed_ms = max(0, int((time.monotonic() - self._window_opened_monotonic) * 1000))
+                meta = dict(client_meta or {})
+                meta.setdefault("adapter_type", seat.adapter_type.value)
+                meta.setdefault("think_ms", elapsed_ms)
+                meta["submitted_at"] = now.isoformat()
+                if is_god_override:
+                    meta["is_god_override"] = True
+
+                seat.stats.actions_submitted += 1
+                seat.stats.total_think_ms += int(meta.get("think_ms", 0))
+                seat.last_seen_at = now
+
+                inner_thought_text = (submission.inner_thought or "").strip()
+                envelope = ActionEnvelope(
+                    match_id=self.match.match_id,
+                    seat_id=seat_id,
+                    turn_seq=self.match.turn_seq,
+                    window_id=phase.window_id,
+                    turn_token=effective_token,
+                    action_hash=action_hash,
+                    ack_seq=submission.ack_seq,
+                    action_type=submission.action_type,
+                    payload=submission.payload,
+                    inner_thought=inner_thought_text,
+                    mental_model=submission.mental_model,
+                    client_meta=meta,
                 )
 
-            # Valid action accepted!
-            self._consecutive_invalid_counts[seat_id] = 0
-            now = utc_now()
-            elapsed_ms = max(0, int((time.monotonic() - self._window_opened_monotonic) * 1000))
-            meta = dict(client_meta or {})
-            meta.setdefault("adapter_type", seat.adapter_type.value)
-            meta.setdefault("think_ms", elapsed_ms)
-            meta["submitted_at"] = now.isoformat()
-            if is_god_override:
-                meta["is_god_override"] = True
-
-            seat.stats.actions_submitted += 1
-            seat.stats.total_think_ms += int(meta.get("think_ms", 0))
-            seat.last_seen_at = now
-
-            inner_thought_text = (submission.inner_thought or "").strip()
-            envelope = ActionEnvelope(
-                match_id=self.match.match_id,
-                seat_id=seat_id,
-                turn_seq=self.match.turn_seq,
-                window_id=phase.window_id,
-                turn_token=effective_token,
-                action_hash=action_hash,
-                ack_seq=submission.ack_seq,
-                action_type=submission.action_type,
-                payload=submission.payload,
-                inner_thought=inner_thought_text,
-                mental_model=submission.mental_model,
-                client_meta=meta,
-            )
-
-            # Hard God-only interception (Red Line #3: never enters plugin state!)
-            god_events: list[DomainEvent] = []
-            thought_event_seq = self.match.event_seq
-            if inner_thought_text:
-                thought_ev = self._make_event(
-                    event_type="core.thought_recorded",
-                    visibility=VisibilityScope(scope="god_only"),
-                    actor_seat_id=seat_id,
-                    payload={"seat_id": seat_id, "inner_thought": inner_thought_text},
-                    summary_text=f"[{seat.display_name} 内心 OS] {inner_thought_text[:120]}",
-                )
-                thought_event_seq = thought_ev.event_seq
-                god_events.append(thought_ev)
-                self.inner_thoughts.append(
-                    {
-                        "id": f"th_{thought_ev.event_seq}",
-                        "event_seq": thought_ev.event_seq,
-                        "round_no": thought_ev.round_no,
-                        "phase_id": thought_ev.phase_id,
-                        "turn_seq": thought_ev.turn_seq,
-                        "seat_id": seat_id,
-                        "thought": inner_thought_text,
-                        "inner_thought": inner_thought_text,
-                        "mental_model": copy.deepcopy(submission.mental_model),
-                        "timestamp": thought_ev.timestamp.isoformat(),
-                    }
-                )
-
-            if submission.mental_model is not None:
-                self.mental_models[seat_id] = copy.deepcopy(submission.mental_model)
-                mm_ev = self._make_event(
-                    event_type="core.mental_model_updated",
-                    visibility=VisibilityScope(scope="god_only"),
-                    actor_seat_id=seat_id,
-                    payload={"seat_id": seat_id, "mental_model": submission.mental_model},
-                    summary_text=f"[{seat.display_name}] 更新心智模型。",
-                )
-                thought_event_seq = mm_ev.event_seq
-                god_events.append(mm_ev)
-
-            if god_events:
-                self._append_and_queue_events(god_events, post_lock)
-                captured_seq = thought_event_seq
-                captured_round = phase.round_no
-                captured_phase = phase.phase_id
-                captured_turn = self.match.turn_seq
-                captured_mm = copy.deepcopy(submission.mental_model)
-
-                async def _emit_thought(
-                    _seq: int = captured_seq,
-                    _r: int = captured_round,
-                    _p: str = captured_phase,
-                    _t: int = captured_turn,
-                    _sid: str = seat_id,
-                    _txt: str = inner_thought_text,
-                    _mm: dict[str, Any] | None = captured_mm,
-                ) -> None:
-                    await self.ws_hub.broadcast_thought(
-                        self.match.match_id,
-                        event_seq=_seq,
-                        round_no=_r,
-                        phase_id=_p,
-                        turn_seq=_t,
-                        seat_id=_sid,
-                        inner_thought=_txt,
-                        mental_model=_mm,
+                # Hard God-only interception (Red Line #3: never enters plugin state!)
+                god_events: list[DomainEvent] = []
+                thought_event_seq = self.match.event_seq
+                raw_reasoning = meta.get("reasoning_text") if isinstance(meta, dict) else None
+                reasoning_text = str(raw_reasoning).strip()[:12000] if raw_reasoning else None
+                effective_thought = inner_thought_text or ("（完成推理并提交动作）" if reasoning_text else "")
+                if effective_thought:
+                    th_payload: dict[str, Any] = {"seat_id": seat_id, "inner_thought": effective_thought}
+                    if reasoning_text:
+                        th_payload["reasoning_text"] = reasoning_text
+                    thought_ev = self._make_event(
+                        event_type="core.thought_recorded",
+                        visibility=VisibilityScope(scope="god_only"),
+                        actor_seat_id=seat_id,
+                        payload=th_payload,
+                        summary_text=f"[{seat.display_name} 内心 OS] {effective_thought[:120]}",
                     )
+                    thought_event_seq = thought_ev.event_seq
+                    god_events.append(thought_ev)
+                    self.inner_thoughts.append(
+                        {
+                            "id": f"th_{thought_ev.event_seq}",
+                            "event_seq": thought_ev.event_seq,
+                            "round_no": thought_ev.round_no,
+                            "phase_id": thought_ev.phase_id,
+                            "turn_seq": thought_ev.turn_seq,
+                            "seat_id": seat_id,
+                            "thought": effective_thought,
+                            "inner_thought": effective_thought,
+                            "reasoning_text": reasoning_text,
+                            "mental_model": copy.deepcopy(submission.mental_model),
+                            "timestamp": thought_ev.timestamp.isoformat(),
+                        }
+                    )
+                    self._compact_inner_thoughts_locked()
 
-                post_lock.append(_emit_thought)
+                if submission.mental_model is not None:
+                    self.mental_models[seat_id] = copy.deepcopy(submission.mental_model)
+                    mm_ev = self._make_event(
+                        event_type="core.mental_model_updated",
+                        visibility=VisibilityScope(scope="god_only"),
+                        actor_seat_id=seat_id,
+                        payload={"seat_id": seat_id, "mental_model": submission.mental_model},
+                        summary_text=f"[{seat.display_name}] 更新心智模型。",
+                    )
+                    thought_event_seq = mm_ev.event_seq
+                    god_events.append(mm_ev)
 
-            # Public submission light (NEVER contains action payload!)
-            submitted_ev = self._make_event(
-                event_type="core.seat_submitted",
-                visibility=VisibilityScope(scope="public"),
-                actor_seat_id=seat_id,
-                payload={
-                    "seat_id": seat_id,
+                if god_events:
+                    self._append_and_queue_events(god_events, post_lock)
+                    captured_seq = thought_event_seq
+                    captured_round = phase.round_no
+                    captured_phase = phase.phase_id
+                    captured_turn = self.match.turn_seq
+                    captured_mm = copy.deepcopy(submission.mental_model)
+
+                    async def _emit_thought(
+                        _seq: int = captured_seq,
+                        _r: int = captured_round,
+                        _p: str = captured_phase,
+                        _t: int = captured_turn,
+                        _sid: str = seat_id,
+                        _txt: str = effective_thought,
+                        _rtxt: str | None = reasoning_text,
+                        _mm: dict[str, Any] | None = captured_mm,
+                    ) -> None:
+                        await self.ws_hub.broadcast_thought(
+                            self.match.match_id,
+                            event_seq=_seq,
+                            round_no=_r,
+                            phase_id=_p,
+                            turn_seq=_t,
+                            seat_id=_sid,
+                            inner_thought=_txt,
+                            reasoning_text=_rtxt,
+                            mental_model=_mm,
+                        )
+
+                    post_lock.append(_emit_thought)
+
+                # Public submission light (NEVER contains action payload!)
+                submitted_ev = self._make_event(
+                    event_type="core.seat_submitted",
+                    visibility=VisibilityScope(scope="public"),
+                    actor_seat_id=seat_id,
+                    payload={
+                        "seat_id": seat_id,
+                        "turn_seq": self.match.turn_seq,
+                        "window_id": phase.window_id,
+                    },
+                    summary_text=f"{seat.display_name} 已提交行动。",
+                )
+                self._append_and_queue_events([submitted_ev], post_lock)
+
+                if seat_id not in phase.submitted_seats:
+                    phase.submitted_seats.append(seat_id)
+                seat.presence_state = SeatPresenceState.SUBMITTED
+                self.seat_manager.mark_seat_submitted(self.match.match_id, seat_id)
+
+                receipt_response = {
+                    "accepted": True,
                     "turn_seq": self.match.turn_seq,
                     "window_id": phase.window_id,
-                },
-                summary_text=f"{seat.display_name} 已提交行动。",
-            )
-            self._append_and_queue_events([submitted_ev], post_lock)
+                    "action_type": envelope.action_type,
+                }
+                await self.store.save_turn_receipt(
+                    match_id=self.match.match_id,
+                    turn_token=effective_token,
+                    seat_id=seat_id,
+                    turn_seq=self.match.turn_seq,
+                    window_id=phase.window_id,
+                    action_hash=action_hash,
+                    response=receipt_response,
+                )
+                await self.store.save_seat(self.match.match_id, seat)
 
-            if seat_id not in phase.submitted_seats:
-                phase.submitted_seats.append(seat_id)
-            seat.presence_state = SeatPresenceState.SUBMITTED
-            self.seat_manager.mark_seat_submitted(self.match.match_id, seat_id)
-
-            receipt_response = {
-                "accepted": True,
-                "turn_seq": self.match.turn_seq,
-                "window_id": phase.window_id,
-                "action_type": envelope.action_type,
-            }
-            await self.store.save_turn_receipt(
-                match_id=self.match.match_id,
-                turn_token=effective_token,
-                seat_id=seat_id,
-                turn_seq=self.match.turn_seq,
-                window_id=phase.window_id,
-                action_hash=action_hash,
-                response=receipt_response,
-            )
-            await self.store.save_seat(self.match.match_id, seat)
-
-            presence_snap = self._seat_presence_snapshot(seat)
-            staged_payload = (
-                action_input.model_dump(mode="json")
-                if phase.policy.mode == TurnMode.SIMULTANEOUS
-                else None
-            )
-
-            cap_submitted = list(phase.submitted_seats)
-
-            async def _broadcast_sub_presence(
-                _p: SeatPresenceSnapshot = presence_snap,
-                _subs: list[str] = cap_submitted,
-                _staged: dict[str, Any] | None = staged_payload,
-            ) -> None:
-                await self.ws_hub.broadcast_seat_presence(
-                    self.match.match_id,
-                    _p,
-                    submitted_seats=_subs,
-                    god_pending_action=_staged,
+                presence_snap = self._seat_presence_snapshot(seat)
+                staged_payload = (
+                    action_input.model_dump(mode="json")
+                    if phase.policy.mode == TurnMode.SIMULTANEOUS
+                    else None
                 )
 
-            post_lock.append(_broadcast_sub_presence)
+                cap_submitted = list(phase.submitted_seats)
 
-            prev_turn_seq = self.match.turn_seq
+                async def _broadcast_sub_presence(
+                    _p: SeatPresenceSnapshot = presence_snap,
+                    _subs: list[str] = cap_submitted,
+                    _staged: dict[str, Any] | None = staged_payload,
+                ) -> None:
+                    await self.ws_hub.broadcast_seat_presence(
+                        self.match.match_id,
+                        _p,
+                        submitted_seats=_subs,
+                        god_pending_action=_staged,
+                    )
 
-            # Branch on TurnMode
-            if phase.policy.mode == TurnMode.SEQUENTIAL:
-                self._cancel_timer()
-                self._retire_window_tokens(phase)
-                ctx = self._make_ctx(round_no=phase.round_no, turn_seq=self.match.turn_seq)
-                step_res = self.plugin.apply_action(self.game_state, seat_id, action_input, ctx)
-                await self._complete_step_and_open_next_locked(step_res, post_lock)
-            elif phase.policy.mode == TurnMode.SIMULTANEOUS:
-                self.pending_actions[seat_id] = action_input
-                barrier_complete = all(
-                    s in self.pending_actions for s in phase.policy.expected_seats
-                )
-                if barrier_complete and phase.policy.allow_early_resolve:
+                post_lock.append(_broadcast_sub_presence)
+
+                prev_turn_seq = self.match.turn_seq
+
+                # Branch on TurnMode
+                if phase.policy.mode == TurnMode.SEQUENTIAL:
                     self._cancel_timer()
                     self._retire_window_tokens(phase)
-                    batch = dict(self.pending_actions)
-                    self.pending_actions.clear()
                     ctx = self._make_ctx(round_no=phase.round_no, turn_seq=self.match.turn_seq)
-                    step_res = self.plugin.resolve_batch(self.game_state, batch, ctx)
+                    step_res = self.plugin.apply_action(self.game_state, seat_id, action_input, ctx)
                     await self._complete_step_and_open_next_locked(step_res, post_lock)
-                else:
-                    # In-place UPDATE current (match_id, turn_seq) snapshot (zero bloat!)
-                    await self.store.update_snapshot_pending(
-                        match_id=self.match.match_id,
-                        turn_seq=self.match.turn_seq,
-                        event_seq=self.match.event_seq,
-                        phase_state=phase,
-                        pending_actions=self.pending_actions,
-                        queued_god=self.match.queued_interventions,
+                elif phase.policy.mode == TurnMode.SIMULTANEOUS:
+                    self.pending_actions[seat_id] = action_input
+                    barrier_complete = all(
+                        s in self.pending_actions for s in phase.policy.expected_seats
                     )
-                    await self.store.save_match(self.match)
+                    if barrier_complete and phase.policy.allow_early_resolve:
+                        self._cancel_timer()
+                        self._retire_window_tokens(phase)
+                        batch = dict(self.pending_actions)
+                        self.pending_actions.clear()
+                        ctx = self._make_ctx(round_no=phase.round_no, turn_seq=self.match.turn_seq)
+                        step_res = self.plugin.resolve_batch(self.game_state, batch, ctx)
+                        await self._complete_step_and_open_next_locked(step_res, post_lock)
+                    else:
+                        # In-place UPDATE current (match_id, turn_seq) snapshot (zero bloat!)
+                        await self.store.update_snapshot_pending(
+                            match_id=self.match.match_id,
+                            turn_seq=self.match.turn_seq,
+                            event_seq=self.match.event_seq,
+                            phase_state=phase,
+                            pending_actions=self.pending_actions,
+                            queued_god=self.match.queued_interventions,
+                        )
+                        await self.store.save_match(self.match)
 
-            # Same-seat fast-path check (e.g. multi-AP tactical grid or sequential follow-up)
-            same_seat_next = (
-                self.match.status == MatchStatus.RUNNING
-                and self.match.turn_seq > prev_turn_seq
-                and self._is_seat_turn_locked(seat_id)
-            )
-            next_pkt = (
-                self._build_turn_packet_locked(seat_id, since_seq=submission.ack_seq)
-                if same_seat_next
-                else None
-            )
-            if same_seat_next:
-                seat.presence_state = SeatPresenceState.THINKING
-                self.seat_manager.mark_seat_thinking(self.match.match_id, seat_id)
+                # Same-seat fast-path check (e.g. multi-AP tactical grid or sequential follow-up)
+                same_seat_next = (
+                    self.match.status == MatchStatus.RUNNING
+                    and self.match.turn_seq > prev_turn_seq
+                    and self._is_seat_turn_locked(seat_id)
+                )
+                next_pkt = (
+                    self._build_turn_packet_locked(seat_id, since_seq=submission.ack_seq)
+                    if same_seat_next
+                    else None
+                )
+                if same_seat_next:
+                    seat.presence_state = SeatPresenceState.THINKING
+                    self.seat_manager.mark_seat_thinking(self.match.match_id, seat_id)
 
-            result = {
-                "accepted": True,
-                "idempotent_replay": False,
-                "turn_seq": prev_turn_seq,
-                "window_id": phase.window_id,
-                "cursor_seq": self.match.event_seq,
-                "same_seat_next_turn": same_seat_next,
-                "next_turn_packet": next_pkt,
-            }
-
-        await self._flush_post_lock(post_lock)
+                result = {
+                    "accepted": True,
+                    "idempotent_replay": False,
+                    "turn_seq": prev_turn_seq,
+                    "window_id": phase.window_id,
+                    "cursor_seq": self.match.event_seq,
+                    "same_seat_next_turn": same_seat_next,
+                    "next_turn_packet": next_pkt,
+                }
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
         return result
 
     # ------------------------------------------------------------------
@@ -1516,9 +1564,12 @@ class MatchActor:
 
     async def pause(self, reason: str = "Paused by God") -> Match:
         post_lock: list[PostLockFn] = []
-        async with self._lock:
-            await self._pause_locked(reason, post_lock)
-        await self._flush_post_lock(post_lock)
+        try:
+            async with self._lock:
+                await self._pause_locked(reason, post_lock)
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
         return self.match
 
     async def _pause_locked(self, reason: str, post_lock: list[PostLockFn]) -> None:
@@ -1555,94 +1606,98 @@ class MatchActor:
 
     async def resume(self) -> Match:
         post_lock: list[PostLockFn] = []
-        async with self._lock:
-            if self.match.status != MatchStatus.PAUSED:
-                raise MatchNotRunningError(
-                    self.match.status.value,
-                    f"Cannot resume match in status '{self.match.status.value}'.",
+        try:
+            async with self._lock:
+                if self.match.status != MatchStatus.PAUSED:
+                    raise MatchNotRunningError(
+                        self.match.status.value,
+                        f"Cannot resume match in status '{self.match.status.value}'.",
+                    )
+                self.match.status = MatchStatus.RUNNING
+                phase = self.match.current_phase
+                if phase is not None:
+                    rem = self._remaining_timeout_sec
+                    if rem is None:
+                        eff = self._compute_effective_timeout_sec(phase.policy)
+                        rem = float(eff) if eff and eff > 0 else None
+                    self._remaining_timeout_sec = None
+                    phase.deadline_at = (
+                        utc_now() + timedelta(seconds=rem) if rem and rem > 0 else None
+                    )
+                    self._window_opened_monotonic = time.monotonic()
+                    self._schedule_turn_timer(self.match.turn_seq, phase.deadline_at)
+
+                    for seat in self.match.seats:
+                        if seat.seat_id in self.exited_seats:
+                            seat.presence_state = SeatPresenceState.ELIMINATED
+                        elif seat.seat_id in phase.submitted_seats:
+                            seat.presence_state = SeatPresenceState.SUBMITTED
+                        elif seat.seat_id in phase.policy.expected_seats:
+                            seat.presence_state = SeatPresenceState.WAITING_ACTION
+                        else:
+                            seat.presence_state = SeatPresenceState.READY
+
+                ev = self._make_event(
+                    event_type="core.match_resumed",
+                    visibility=VisibilityScope(scope="public"),
+                    payload={},
+                    summary_text="对局已恢复进行。",
                 )
-            self.match.status = MatchStatus.RUNNING
-            phase = self.match.current_phase
-            if phase is not None:
-                rem = self._remaining_timeout_sec
-                if rem is None:
-                    eff = self._compute_effective_timeout_sec(phase.policy)
-                    rem = float(eff) if eff and eff > 0 else None
-                self._remaining_timeout_sec = None
-                phase.deadline_at = (
-                    utc_now() + timedelta(seconds=rem) if rem and rem > 0 else None
-                )
-                self._window_opened_monotonic = time.monotonic()
-                self._schedule_turn_timer(self.match.turn_seq, phase.deadline_at)
+                self._append_and_queue_events([ev], post_lock)
+                await self.store.save_match(self.match)
+                self._queue_match_state_changed(post_lock, reason="resumed")
 
-                for seat in self.match.seats:
-                    if seat.seat_id in self.exited_seats:
-                        seat.presence_state = SeatPresenceState.ELIMINATED
-                    elif seat.seat_id in phase.submitted_seats:
-                        seat.presence_state = SeatPresenceState.SUBMITTED
-                    elif seat.seat_id in phase.policy.expected_seats:
-                        seat.presence_state = SeatPresenceState.WAITING_ACTION
-                    else:
-                        seat.presence_state = SeatPresenceState.READY
+                # Re-dispatch TurnPackets for unsubmitted expected seats
+                pending_packets: dict[str, TurnPacket] = {}
+                if phase is not None:
+                    for sid in phase.policy.expected_seats:
+                        if sid not in phase.submitted_seats:
+                            pending_packets[sid] = self._build_turn_packet_locked(sid)
+                cap_presences = [self._seat_presence_snapshot(s) for s in self.match.seats]
 
-            ev = self._make_event(
-                event_type="core.match_resumed",
-                visibility=VisibilityScope(scope="public"),
-                payload={},
-                summary_text="对局已恢复进行。",
-            )
-            self._append_and_queue_events([ev], post_lock)
-            await self.store.save_match(self.match)
-            self._queue_match_state_changed(post_lock, reason="resumed")
+                async def _dispatch_resume() -> None:
+                    await self.seat_manager.dispatch_match_resumed(self.match.match_id)
+                    for p in cap_presences:
+                        await self.ws_hub.broadcast_seat_presence(self.match.match_id, p)
+                    for sid, pkt in pending_packets.items():
+                        await self.seat_manager.dispatch_turn_open(self.match.match_id, sid, pkt)
 
-            # Re-dispatch TurnPackets for unsubmitted expected seats
-            pending_packets: dict[str, TurnPacket] = {}
-            if phase is not None:
-                for sid in phase.policy.expected_seats:
-                    if sid not in phase.submitted_seats:
-                        pending_packets[sid] = self._build_turn_packet_locked(sid)
-            cap_presences = [self._seat_presence_snapshot(s) for s in self.match.seats]
-
-            async def _dispatch_resume() -> None:
-                await self.seat_manager.dispatch_match_resumed(self.match.match_id)
-                for p in cap_presences:
-                    await self.ws_hub.broadcast_seat_presence(self.match.match_id, p)
-                for sid, pkt in pending_packets.items():
-                    await self.seat_manager.dispatch_turn_open(self.match.match_id, sid, pkt)
-
-            post_lock.append(_dispatch_resume)
-
-        await self._flush_post_lock(post_lock)
+                post_lock.append(_dispatch_resume)
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
         return self.match
 
     async def abort(self, reason: str = "Aborted by God") -> Match:
         post_lock: list[PostLockFn] = []
-        async with self._lock:
-            if self.match.status in (MatchStatus.FINISHED, MatchStatus.ABORTED):
-                return self.match
-            self._cancel_timer()
-            if self.match.current_phase is not None:
-                self._retire_window_tokens(self.match.current_phase)
-                self.match.current_phase.deadline_at = None
-            self.match.status = MatchStatus.ABORTED
-            self.match.finished_at = utc_now()
-            ev = self._make_event(
-                event_type="core.match_aborted",
-                visibility=VisibilityScope(scope="public"),
-                payload={"reason": reason},
-                summary_text=f"对局已中止：{reason}",
-            )
-            self._append_and_queue_events([ev], post_lock)
-            await self.store.save_match(self.match)
-            self._queue_match_state_changed(post_lock, reason=reason)
-            summary = {"match_id": self.match.match_id, "status": "aborted", "reason": reason}
+        try:
+            async with self._lock:
+                if self.match.status in (MatchStatus.FINISHED, MatchStatus.ABORTED):
+                    return self.match
+                self._cancel_timer()
+                if self.match.current_phase is not None:
+                    self._retire_window_tokens(self.match.current_phase)
+                    self.match.current_phase.deadline_at = None
+                self.match.status = MatchStatus.ABORTED
+                self.match.finished_at = utc_now()
+                ev = self._make_event(
+                    event_type="core.match_aborted",
+                    visibility=VisibilityScope(scope="public"),
+                    payload={"reason": reason},
+                    summary_text=f"对局已中止：{reason}",
+                )
+                self._append_and_queue_events([ev], post_lock)
+                await self.store.save_match(self.match)
+                self._queue_match_state_changed(post_lock, reason=reason)
+                summary = {"match_id": self.match.match_id, "status": "aborted", "reason": reason}
 
-            async def _notify_abort() -> None:
-                await self.seat_manager.dispatch_match_ended(self.match.match_id, summary)
+                async def _notify_abort() -> None:
+                    await self.seat_manager.dispatch_match_ended(self.match.match_id, summary)
 
-            post_lock.append(_notify_abort)
-
-        await self._flush_post_lock(post_lock)
+                post_lock.append(_notify_abort)
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
         return self.match
 
     async def force_skip_seat(
@@ -1725,40 +1780,44 @@ class MatchActor:
         base_url: str | None = None,
     ) -> dict[str, Any]:
         post_lock: list[PostLockFn] = []
-        async with self._lock:
-            seat = self._require_seat(seat_id)
-            old_type = seat.adapter_type
-            new_token = generate_seat_token()
-            seat.seat_token_hash = hash_token(new_token)
-            self.seat_tokens[seat_id] = new_token
-            seat.adapter_type = new_adapter_type
-            if new_config is not None:
-                seat.adapter_config = dict(new_config)
-            if display_name:
-                seat.display_name = display_name
-            if model_label is not None:
-                seat.model_label = model_label
-            await self.store.save_seat(self.match.match_id, seat)
+        try:
+            async with self._lock:
+                seat = self._require_seat(seat_id)
+                old_type = seat.adapter_type
+                new_token = generate_seat_token()
+                seat.seat_token_hash = hash_token(new_token)
+                self.seat_tokens[seat_id] = new_token
+                seat.adapter_type = new_adapter_type
+                if new_config is not None:
+                    seat.adapter_config = dict(new_config)
+                if display_name:
+                    seat.display_name = display_name
+                if model_label is not None:
+                    seat.model_label = model_label
+                await self.store.save_seat(self.match.match_id, seat)
 
-            ev = self._make_event(
-                event_type="core.seat_adapter_swapped",
-                visibility=VisibilityScope(scope="god_only"),
-                actor_seat_id=seat_id,
-                payload={
-                    "seat_id": seat_id,
-                    "old_adapter_type": old_type.value,
-                    "new_adapter_type": new_adapter_type.value,
-                },
-                summary_text=f"座位 {seat.display_name} 热切换：{old_type.value} → {new_adapter_type.value}。",
-            )
-            self._append_and_queue_events([ev], post_lock)
-            current_pkt = (
-                self._build_turn_packet_locked(seat_id)
-                if self._is_seat_turn_locked(seat_id)
-                else None
-            )
-            callbacks = self.build_adapter_callbacks()
-            prompts_info = self.get_join_prompts_for_seat(seat_id, base_url=base_url)
+                ev = self._make_event(
+                    event_type="core.seat_adapter_swapped",
+                    visibility=VisibilityScope(scope="god_only"),
+                    actor_seat_id=seat_id,
+                    payload={
+                        "seat_id": seat_id,
+                        "old_adapter_type": old_type.value,
+                        "new_adapter_type": new_adapter_type.value,
+                    },
+                    summary_text=f"座位 {seat.display_name} 热切换：{old_type.value} → {new_adapter_type.value}。",
+                )
+                self._append_and_queue_events([ev], post_lock)
+                current_pkt = (
+                    self._build_turn_packet_locked(seat_id)
+                    if self._is_seat_turn_locked(seat_id)
+                    else None
+                )
+                callbacks = self.build_adapter_callbacks()
+                prompts_info = self.get_join_prompts_for_seat(seat_id, base_url=base_url)
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
 
         adapter = await self.seat_manager.replace_adapter(
             self.match.match_id,
@@ -1770,7 +1829,6 @@ class MatchActor:
             current_packet=current_pkt,
         )
         await self.ws_hub.broadcast_seat_presence(self.match.match_id, adapter.get_presence())
-        await self._flush_post_lock(post_lock)
         return {
             "seat": seat.to_public_info().model_dump(mode="json"),
             **prompts_info,
@@ -1785,133 +1843,145 @@ class MatchActor:
                 else None
             )
             prompt_info = self.get_join_prompts_for_seat(seat_id, base_url=base_url)
-        nudge_res = await self.seat_manager.nudge_seat(self.match.match_id, seat_id, current_packet=pkt)
+        nudge_fn = self.seat_manager.nudge_seat
+        if base_url is not None and "base_url" in inspect.signature(nudge_fn).parameters:
+            nudge_res = await nudge_fn(
+                self.match.match_id,
+                seat_id,
+                current_packet=pkt,
+                base_url=base_url,
+            )
+        else:
+            nudge_res = await nudge_fn(self.match.match_id, seat_id, current_packet=pkt)
+        ps_cmd = prompt_info.get("prompts", {}).get("nudge_command_ps") or nudge_res.get("nudge_command_ps", "")
         return {
             **nudge_res,
-            "nudge_command_ps": prompt_info.get("prompts", {}).get("nudge_command_ps", ""),
+            "nudge_command_ps": ps_cmd,
         }
 
     async def inject_god_card(self, req: GodInterventionRequest) -> dict[str, Any]:
         post_lock: list[PostLockFn] = []
-        async with self._lock:
-            if self.match.status not in (MatchStatus.RUNNING, MatchStatus.PAUSED):
-                raise GodInterventionRejectedError(
-                    f"Cannot inject god card while match is '{self.match.status.value}'."
-                )
-            card_spec = self._find_god_card(req.card_id)
-            if card_spec is None:
-                raise GodInterventionRejectedError(
-                    f"Unknown god card '{req.card_id}' for game '{self.match.game_id}'.",
-                    http_status=422,
-                )
-            current_phase_id = self.match.current_phase.phase_id if self.match.current_phase else ""
-            if not self._is_phase_allowed(card_spec, current_phase_id):
-                raise GodInterventionRejectedError(
-                    f"God card '{req.card_id}' is not allowed in phase '{current_phase_id}'. "
-                    f"Allowed phases: {card_spec.allowed_phases}",
-                    http_status=409,
-                )
-
-            timing = req.timing or card_spec.default_timing
-            intervention_id = req.intervention_id or f"gi_{secrets.token_hex(4)}"
-
-            if timing == GodCardTiming.IMMEDIATE:
-                ctx = self._make_ctx(
-                    round_no=self.match.current_phase.round_no if self.match.current_phase else 0,
-                    turn_seq=self.match.turn_seq,
-                )
-                try:
-                    card_res = self.plugin.apply_god_card(
-                        self.game_state,
-                        req.card_id,
-                        dict(req.params),
-                        ctx,
-                    )
-                except Exception as exc:
+        try:
+            async with self._lock:
+                if self.match.status not in (MatchStatus.RUNNING, MatchStatus.PAUSED):
                     raise GodInterventionRejectedError(
-                        f"Plugin rejected god card '{req.card_id}': {exc}",
+                        f"Cannot inject god card while match is '{self.match.status.value}'."
+                    )
+                card_spec = self._find_god_card(req.card_id)
+                if card_spec is None:
+                    raise GodInterventionRejectedError(
+                        f"Unknown god card '{req.card_id}' for game '{self.match.game_id}'.",
                         http_status=422,
-                    ) from exc
+                    )
+                current_phase_id = self.match.current_phase.phase_id if self.match.current_phase else ""
+                if not self._is_phase_allowed(card_spec, current_phase_id):
+                    raise GodInterventionRejectedError(
+                        f"God card '{req.card_id}' is not allowed in phase '{current_phase_id}'. "
+                        f"Allowed phases: {card_spec.allowed_phases}",
+                        http_status=409,
+                    )
 
-                self.game_state = card_res.state
-                ann = req.announcement or f"【上帝空投】{card_spec.name}：{card_spec.description}"
-                vis = VisibilityScope(scope="public" if card_spec.public_announcement else "god_only")
-                god_ev = self._make_event(
-                    event_type="core.god_intervention",
-                    visibility=vis,
-                    payload={
+                timing = req.timing or card_spec.default_timing
+                intervention_id = req.intervention_id or f"gi_{secrets.token_hex(4)}"
+
+                if timing == GodCardTiming.IMMEDIATE:
+                    ctx = self._make_ctx(
+                        round_no=self.match.current_phase.round_no if self.match.current_phase else 0,
+                        turn_seq=self.match.turn_seq,
+                    )
+                    try:
+                        card_res = self.plugin.apply_god_card(
+                            self.game_state,
+                            req.card_id,
+                            dict(req.params),
+                            ctx,
+                        )
+                    except Exception as exc:
+                        raise GodInterventionRejectedError(
+                            f"Plugin rejected god card '{req.card_id}': {exc}",
+                            http_status=422,
+                        ) from exc
+
+                    self.game_state = card_res.state
+                    ann = req.announcement or f"【上帝空投】{card_spec.name}：{card_spec.description}"
+                    vis = VisibilityScope(scope="public" if card_spec.public_announcement else "god_only")
+                    god_ev = self._make_event(
+                        event_type="core.god_intervention",
+                        visibility=vis,
+                        payload={
+                            "intervention_id": intervention_id,
+                            "card_id": req.card_id,
+                            "name": card_spec.name,
+                            "timing": timing.value,
+                            "status": "applied",
+                            "params": req.params,
+                            "announcement": ann,
+                        },
+                        summary_text=ann,
+                    )
+                    plugin_events = [
+                        self._make_event(
+                            event_type=d.event_type,
+                            visibility=d.visibility,
+                            actor_seat_id=d.actor_seat_id,
+                            payload=d.payload,
+                            summary_text=d.summary_text,
+                        )
+                        for d in card_res.events
+                    ]
+                    self._append_and_queue_events([god_ev, *plugin_events], post_lock)
+
+                    outcome = card_res.outcome or self.plugin.check_outcome(self.game_state)
+                    if outcome is not None:
+                        await self._sync_exited_seats_locked(post_lock)
+                        await self._finish_match_locked(outcome, post_lock)
+                    elif self.match.current_phase is not None:
+                        await self.store.save_snapshot(
+                            match_id=self.match.match_id,
+                            turn_seq=self.match.turn_seq,
+                            event_seq=self.match.event_seq,
+                            phase_state=self.match.current_phase,
+                            game_state=self.game_state,
+                            rng_state_json=serialize_rng_state(self.rng),
+                            pending_actions=self.pending_actions,
+                            queued_god=self.match.queued_interventions,
+                        )
+                        await self.store.save_match(self.match)
+                    response = {
                         "intervention_id": intervention_id,
                         "card_id": req.card_id,
-                        "name": card_spec.name,
                         "timing": timing.value,
                         "status": "applied",
-                        "params": req.params,
-                        "announcement": ann,
-                    },
-                    summary_text=ann,
-                )
-                plugin_events = [
-                    self._make_event(
-                        event_type=d.event_type,
-                        visibility=d.visibility,
-                        actor_seat_id=d.actor_seat_id,
-                        payload=d.payload,
-                        summary_text=d.summary_text,
+                    }
+                else:
+                    queued = QueuedGodIntervention(
+                        intervention_id=intervention_id,
+                        card_id=req.card_id,
+                        params=dict(req.params),
+                        timing=timing,
+                        announcement=req.announcement,
+                        queued_at=utc_now(),
                     )
-                    for d in card_res.events
-                ]
-                self._append_and_queue_events([god_ev, *plugin_events], post_lock)
-
-                outcome = card_res.outcome or self.plugin.check_outcome(self.game_state)
-                if outcome is not None:
-                    await self._sync_exited_seats_locked(post_lock)
-                    await self._finish_match_locked(outcome, post_lock)
-                elif self.match.current_phase is not None:
-                    await self.store.save_snapshot(
-                        match_id=self.match.match_id,
-                        turn_seq=self.match.turn_seq,
-                        event_seq=self.match.event_seq,
-                        phase_state=self.match.current_phase,
-                        game_state=self.game_state,
-                        rng_state_json=serialize_rng_state(self.rng),
-                        pending_actions=self.pending_actions,
-                        queued_god=self.match.queued_interventions,
-                    )
-                    await self.store.save_match(self.match)
-                response = {
-                    "intervention_id": intervention_id,
-                    "card_id": req.card_id,
-                    "timing": timing.value,
-                    "status": "applied",
-                }
-            else:
-                queued = QueuedGodIntervention(
-                    intervention_id=intervention_id,
-                    card_id=req.card_id,
-                    params=dict(req.params),
-                    timing=timing,
-                    announcement=req.announcement,
-                    queued_at=utc_now(),
-                )
-                self.match.queued_interventions.append(queued)
-                if self.match.current_phase is not None:
-                    await self.store.update_snapshot_pending(
-                        match_id=self.match.match_id,
-                        turn_seq=self.match.turn_seq,
-                        event_seq=self.match.event_seq,
-                        phase_state=self.match.current_phase,
-                        pending_actions=self.pending_actions,
-                        queued_god=self.match.queued_interventions,
-                    )
-                response = {
-                    "intervention_id": intervention_id,
-                    "card_id": req.card_id,
-                    "timing": timing.value,
-                    "status": "queued",
-                    "queued_count": len(self.match.queued_interventions),
-                }
-
-        await self._flush_post_lock(post_lock)
+                    self.match.queued_interventions.append(queued)
+                    if self.match.current_phase is not None:
+                        await self.store.update_snapshot_pending(
+                            match_id=self.match.match_id,
+                            turn_seq=self.match.turn_seq,
+                            event_seq=self.match.event_seq,
+                            phase_state=self.match.current_phase,
+                            pending_actions=self.pending_actions,
+                            queued_god=self.match.queued_interventions,
+                        )
+                    response = {
+                        "intervention_id": intervention_id,
+                        "card_id": req.card_id,
+                        "timing": timing.value,
+                        "status": "queued",
+                        "queued_count": len(self.match.queued_interventions),
+                    }
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
         return response
 
     async def cancel_queued_god_card(self, intervention_id: str) -> bool:
@@ -2052,67 +2122,72 @@ class MatchActor:
 
     async def record_seat_usage(self, delta: SeatUsageDelta) -> None:
         post_lock: list[PostLockFn] = []
-        async with self._lock:
-            seat = self.match.get_seat(delta.seat_id)
-            if seat is None:
-                return
-            seat.stats.est_prompt_tokens += delta.prompt_tokens
-            seat.stats.est_completion_tokens += delta.completion_tokens
-            seat.stats.cached_tokens += delta.cached_tokens
-            seat.stats.reasoning_tokens += delta.reasoning_tokens
-            seat.stats.est_cost_usd = round(seat.stats.est_cost_usd + delta.est_cost_usd, 6)
-            seat.stats.total_think_ms += delta.think_ms
-            seat.stats.wait_polls += delta.wait_polls
-            await self.store.save_seat(self.match.match_id, seat)
+        try:
+            async with self._lock:
+                seat = self.match.get_seat(delta.seat_id)
+                if seat is None:
+                    return
+                seat.stats.est_prompt_tokens += delta.prompt_tokens
+                seat.stats.est_completion_tokens += delta.completion_tokens
+                seat.stats.cached_tokens += delta.cached_tokens
+                seat.stats.reasoning_tokens += delta.reasoning_tokens
+                seat.stats.est_cost_usd = round(seat.stats.est_cost_usd + delta.est_cost_usd, 6)
+                seat.stats.total_think_ms += delta.think_ms
+                seat.stats.wait_polls += delta.wait_polls
+                await self.store.save_seat(self.match.match_id, seat)
 
-            totals = self._compute_match_cost_totals()
-            cap_stats = seat.stats.model_dump(mode="json")
-            all_stats = {s.seat_id: s.stats.model_dump(mode="json") for s in self.match.seats}
+                totals = self._compute_match_cost_totals()
+                cap_stats = seat.stats.model_dump(mode="json")
+                all_stats = {s.seat_id: s.stats.model_dump(mode="json") for s in self.match.seats}
 
-            async def _broadcast_cost(
-                _sid: str = seat.seat_id,
-                _ss: dict[str, Any] = cap_stats,
-                _tot: dict[str, Any] = totals,
-                _all: dict[str, dict[str, Any]] = all_stats,
-            ) -> None:
-                await self.ws_hub.broadcast_cost_updated(
-                    self.match.match_id,
-                    seat_id=_sid,
-                    seat_stats=_ss,
-                    match_totals=_tot,
-                    all_seat_stats=_all,
-                )
-
-            post_lock.append(_broadcast_cost)
-
-            # Soft budget guard -> auto-pause with ERR_BUDGET_EXCEEDED
-            cost_limit = self.match.limits.cost_guard_usd
-            tok_limit = self.match.limits.token_budget
-            total_tokens = totals["est_prompt_tokens"] + totals["est_completion_tokens"]
-            if self.match.status == MatchStatus.RUNNING:
-                if (cost_limit is not None and totals["est_cost_usd"] >= cost_limit) or (
-                    tok_limit is not None and total_tokens >= tok_limit
-                ):
-                    await self._pause_locked(
-                        f"{ErrorCode.ERR_BUDGET_EXCEEDED.value}: budget ceiling reached "
-                        f"(cost=${totals['est_cost_usd']:.4f}, tokens={total_tokens}).",
-                        post_lock,
+                async def _broadcast_cost(
+                    _sid: str = seat.seat_id,
+                    _ss: dict[str, Any] = cap_stats,
+                    _tot: dict[str, Any] = totals,
+                    _all: dict[str, dict[str, Any]] = all_stats,
+                ) -> None:
+                    await self.ws_hub.broadcast_cost_updated(
+                        self.match.match_id,
+                        seat_id=_sid,
+                        seat_stats=_ss,
+                        match_totals=_tot,
+                        all_seat_stats=_all,
                     )
 
-        await self._flush_post_lock(post_lock)
+                post_lock.append(_broadcast_cost)
+
+                # Soft budget guard -> auto-pause with ERR_BUDGET_EXCEEDED
+                cost_limit = self.match.limits.cost_guard_usd
+                tok_limit = self.match.limits.token_budget
+                total_tokens = totals["est_prompt_tokens"] + totals["est_completion_tokens"]
+                if self.match.status == MatchStatus.RUNNING:
+                    if (cost_limit is not None and totals["est_cost_usd"] >= cost_limit) or (
+                        tok_limit is not None and total_tokens >= tok_limit
+                    ):
+                        await self._pause_locked(
+                            f"{ErrorCode.ERR_BUDGET_EXCEEDED.value}: budget ceiling reached "
+                            f"(cost=${totals['est_cost_usd']:.4f}, tokens={total_tokens}).",
+                            post_lock,
+                        )
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
 
     async def handle_adapter_error(self, seat_id: str, error_code: str, message: str) -> None:
         post_lock: list[PostLockFn] = []
-        async with self._lock:
-            seat = self.match.get_seat(seat_id)
-            if seat is not None and seat.seat_id not in self.exited_seats:
-                seat.presence_state = SeatPresenceState.PAUSED
-            if self.match.status == MatchStatus.RUNNING:
-                await self._pause_locked(
-                    f"Seat '{seat_id}' adapter error ({error_code}): {message}",
-                    post_lock,
-                )
-        await self._flush_post_lock(post_lock)
+        try:
+            async with self._lock:
+                seat = self.match.get_seat(seat_id)
+                if seat is not None and seat.seat_id not in self.exited_seats:
+                    seat.presence_state = SeatPresenceState.PAUSED
+                if self.match.status == MatchStatus.RUNNING:
+                    await self._pause_locked(
+                        f"Seat '{seat_id}' adapter error ({error_code}): {message}",
+                        post_lock,
+                    )
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
 
     # ------------------------------------------------------------------
     # Views & WS Snapshot Builders
@@ -2158,14 +2233,21 @@ class MatchActor:
                     if self.match.current_phase
                     else {}
                 )
+                self._compact_inner_thoughts_locked()
+                bounded_thoughts = list(self.inner_thoughts)
+                serialized_events = (
+                    [self._serialize_snapshot_event_for_god(ev) for ev in all_events]
+                    if last_seq == 0
+                    else []
+                )
                 snapshot_payload: dict[str, Any] = {
                     "role": "god",
                     "match": match_summary,
                     "view": god_view.model_dump(mode="json"),
                     "mental_models": copy.deepcopy(self.mental_models),
                     "pending_actions": pending_for_god,
-                    "thoughts": list(self.inner_thoughts),
-                    "inner_thoughts": list(self.inner_thoughts),
+                    "thoughts": bounded_thoughts,
+                    "inner_thoughts": bounded_thoughts,
                     "presence": full_presences,
                     "presences": full_presences,
                     "bookmarks": [b.model_dump(mode="json") for b in bookmarks],
@@ -2173,11 +2255,11 @@ class MatchActor:
                         q.model_dump(mode="json") for q in self.match.queued_interventions
                     ],
                     "cost_totals": self._compute_match_cost_totals(),
-                    "events": [ev.model_dump(mode="json") for ev in all_events] if last_seq == 0 else [],
+                    "events": serialized_events,
                     "last_event_seq": self.match.event_seq,
                 }
                 missed_thoughts = [
-                    t for t in self.inner_thoughts if int(t.get("event_seq", 0)) > last_seq
+                    t for t in bounded_thoughts if int(t.get("event_seq", 0)) > last_seq
                 ] if last_seq > 0 else []
                 return snapshot_payload, missed_raw, missed_thoughts
 
@@ -2588,34 +2670,47 @@ class MatchActor:
             return
         post_lock: list[PostLockFn] = []
         auto_fallback_seats: list[str] = []
-        async with self._lock:
-            if self.match.status != MatchStatus.RUNNING or self.match.turn_seq != expected_turn_seq:
-                return
-            phase = self.match.current_phase
-            if phase is None:
-                return
-            missing = [s for s in phase.policy.expected_seats if s not in phase.submitted_seats]
-            if not missing:
-                return
-            for sid in missing:
-                seat = self.match.get_seat(sid)
-                if seat is not None:
-                    seat.stats.timeouts += 1
-                    await self.store.save_seat(self.match.match_id, seat)
-            if phase.policy.timeout_behavior == TimeoutBehavior.PAUSE_FOR_GOD:
-                await self._pause_locked(
-                    f"Turn timeout reached for seats: {', '.join(missing)}.",
-                    post_lock,
-                )
-            else:
-                auto_fallback_seats = missing
-
-        await self._flush_post_lock(post_lock)
+        try:
+            async with self._lock:
+                if self.match.status != MatchStatus.RUNNING or self.match.turn_seq != expected_turn_seq:
+                    return
+                phase = self.match.current_phase
+                if phase is None:
+                    return
+                missing = [s for s in phase.policy.expected_seats if s not in phase.submitted_seats]
+                if not missing:
+                    return
+                for sid in missing:
+                    seat = self.match.get_seat(sid)
+                    if seat is not None:
+                        seat.stats.timeouts += 1
+                        await self.store.save_seat(self.match.match_id, seat)
+                if phase.policy.timeout_behavior == TimeoutBehavior.PAUSE_FOR_GOD:
+                    await self._pause_locked(
+                        f"Turn timeout reached for seats: {', '.join(missing)}.",
+                        post_lock,
+                    )
+                else:
+                    auto_fallback_seats = missing
+        finally:
+            if post_lock:
+                await self._flush_post_lock(post_lock)
         for sid in auto_fallback_seats:
             try:
                 await self.force_skip_seat(sid)
             except Exception as exc:
                 logger.warning("Auto-fallback skip failed for %s: %s", sid, exc)
+
+    @staticmethod
+    def _serialize_snapshot_event_for_god(ev: DomainEvent) -> dict[str, Any]:
+        """Serialize DomainEvent for `snapshot.full` without duplicating raw `reasoning_text`."""
+        data = ev.model_dump(mode="json")
+        if ev.event_type == "core.thought_recorded" and isinstance(data.get("payload"), dict):
+            if "reasoning_text" in data["payload"]:
+                payload = dict(data["payload"])
+                payload.pop("reasoning_text", None)
+                data["payload"] = payload
+        return data
 
     def _retire_window_tokens(self, phase: PhaseState) -> None:
         for tok in phase.active_turn_tokens.values():

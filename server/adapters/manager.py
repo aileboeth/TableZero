@@ -242,6 +242,7 @@ class SeatManager:
         match_id: str,
         seat_id: str,
         current_packet: TurnPacket | None = None,
+        base_url: str | None = None,
     ) -> dict[str, Any]:
         adapter = self.get_adapter(match_id, seat_id)
         if adapter is None:
@@ -254,7 +255,15 @@ class SeatManager:
 
         # Pull CLI / MCP adapters: wake mailbox + generate copyable resume/resync command
         self.notify_seat(match_id, seat_id, "state_change")
-        base_url = self._settings.base_url if self._settings is not None else "http://127.0.0.1:8765"
+        effective_base_url = (
+            base_url.strip().rstrip("/")
+            if base_url and base_url.strip()
+            else (
+                self._settings.base_url.rstrip("/")
+                if self._settings is not None
+                else "http://127.0.0.1:8765"
+            )
+        )
         cli_path = (
             str(self._settings.cli_script_path)
             if self._settings is not None
@@ -262,7 +271,7 @@ class SeatManager:
         )
         raw_token = self._seat_tokens.get((match_id, seat_id), "<seat_token>")
         cmds = self._prompt_generator.build_nudge_commands(
-            base_url=base_url,
+            base_url=effective_base_url,
             match_id=match_id,
             seat_id=seat_id,
             seat_token=raw_token,

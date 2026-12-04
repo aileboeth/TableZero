@@ -1471,3 +1471,133 @@ def test_template_skeleton_conforms_to_protocol_and_runs() -> None:
             break
     assert outcome is not None
     assert len(outcome.winner_seats) == 1
+
+
+def test_blackout_blocks_personal_tasks_until_fixed() -> None:
+    cfg = {
+        "preset": "compact_4p",
+        "blackout_blocks_tasks": True,
+        "role_assignments": {
+            "seat_1": "impostor",
+            "seat_2": "crewmate",
+            "seat_3": "crewmate",
+            "seat_4": "crewmate",
+        },
+    }
+    state, ctx = start_action_phase(PLUGIN, 4, cfg)
+    # Give seat_2 an unfinished personal task in cafeteria
+    state["seats"]["seat_2"]["room"] = "cafeteria"
+    state["seats"]["seat_2"]["personal_tasks"][0] = {
+        "task_id": "t_cafe_1",
+        "task_key": "cafe_dispense",
+        "room": "cafeteria",
+        "name": "校准饮食分发器",
+        "completed": False,
+        "is_visual_scan": False,
+        "is_shared": False,
+        "is_fake": False,
+    }
+    state["active_sabotage"] = {"type": "lights_out", "god_surge": False}
+
+    # Personal task must be rejected during lights_out with clear electrical fix hint
+    bad_task = ActionInput(
+        action_type="action_turn",
+        payload={"move_mode": "stay", "move_to": "cafeteria", "room_action": "do_task"},
+    )
+    vr = PLUGIN.validate_action(state, "seat_2", bad_task)
+    assert not vr.ok
+    assert "断电" in (vr.reason or "")
+    assert "electrical" in (vr.hint or "")
+
+    # Shared emergency overflow tasks remain doable even during lights_out
+    state["shared_overflow_tasks"]["cafeteria"].append(
+        {
+            "task_id": "t_shared_1",
+            "task_key": "shared_emg",
+            "room": "cafeteria",
+            "name": "应急共享任务",
+            "completed": False,
+            "is_visual_scan": False,
+            "is_shared": True,
+            "is_fake": False,
+        }
+    )
+    assert PLUGIN.validate_action(state, "seat_2", bad_task).ok
+
+    # Once lights_out is cleared, personal task is doable again
+    state["shared_overflow_tasks"]["cafeteria"].clear()
+    state["active_sabotage"] = None
+    assert PLUGIN.validate_action(state, "seat_2", bad_task).ok
+
+
+def test_post_game_chat_after_party_includes_dead_and_ejected_players() -> None:
+    cfg = {
+        "preset": "compact_4p",
+        "kill_cooldown_initial": 0,
+        "enable_post_game_chat": True,
+        "role_assignments": {
+            "seat_1": "impostor",
+            "seat_2": "crewmate",
+            "seat_3": "crewmate",
+            "seat_4": "crewmate",
+        },
+    }
+    state, ctx = start_action_phase(PLUGIN, 4, cfg)
+
+    # Round 1: seat_1 kills seat_2 in cafeteria; seat_2 stays un-exited for After-Party!
+    r1 = {sid: stay_idle(state, sid) for sid in state["seat_order"]}
+    r1["seat_1"] = ActionInput(
+        action_type="action_turn",
+        payload={
+            "move_mode": "stay",
+            "move_to": "cafeteria",
+            "room_action": "kill",
+            "target_seat_id": "seat_2",
+        },
+    )
+    res1 = PLUGIN.resolve_batch(state, r1, ctx)
+    state = res1.state
+    assert not state["seats"]["seat_2"]["alive"]
+    assert PLUGIN.get_exited_seats(state) == []
+
+    # Round 2: seat_1 kills seat_3 -> 1 impostor vs 1 crewmate triggers IMPOSTOR_WIN_PARITY,
+    # which must enter post_game_chat BEFORE finalizing outcome!
+    state["seats"]["seat_1"]["kill_cd"] = 0
+    r2 = {sid: stay_idle(state, sid) for sid in PLUGIN._alive_seat_ids(state)}
+    r2["seat_1"] = ActionInput(
+        action_type="action_turn",
+        payload={
+            "move_mode": "stay",
+            "move_to": "cafeteria",
+            "room_action": "kill",
+            "target_seat_id": "seat_3",
+        },
+    )
+    res2 = PLUGIN.resolve_batch(state, r2, ctx)
+    assert res2.outcome is None
+    state = res2.state
+    assert state["phase_id"] == "post_game_chat"
+    assert PLUGIN.check_outcome(state) is None
+    assert any(e.event_type == "game.after_party_started" for e in res2.events)
+
+    # All 4 seats (including assassinated seat_2 & seat_3) see final_roles and submit post-game comments
+    pol = PLUGIN.get_turn_policy(state)
+    assert pol.expected_seats == ["seat_1", "seat_2", "seat_3", "seat_4"]
+    dead_view = PLUGIN.render_view(state, "seat_2")
+    assert dead_view.public_board["final_roles"]["seat_1"]["role"] == "impostor"
+    assert dead_view.public_board["outcome"]["winner_factions"] == ["impostor"]
+
+    chat_actions = {
+        "seat_1": ActionInput(action_type="post_game_chat", payload={"comment": "不装了，两刀收工！"}),
+        "seat_2": ActionInput(action_type="post_game_chat", payload={"comment": "第一刀就砍我，太狠了！"}),
+        "seat_3": ActionInput(action_type="post_game_chat", payload={"comment": "大意了没闪！"}),
+        "seat_4": ActionInput(action_type="post_game_chat", payload={"comment": "还没反应过来队友就没了。"}),
+    }
+    res_final = PLUGIN.resolve_batch(state, chat_actions, ctx)
+    assert res_final.outcome is not None
+    assert res_final.outcome.winner_factions == ["impostor"]
+    assert res_final.state["phase_id"] == "game_over"
+    comments = res_final.state["post_game_comments"]
+    assert len(comments) == 4
+    assert comments[1]["seat_id"] == "seat_2" and comments[1]["alive_at_end"] is False
+    assert any(e.event_type == "game.post_game_comment" for e in res_final.events)

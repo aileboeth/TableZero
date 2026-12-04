@@ -22,6 +22,7 @@ from server.core.models import (
     GameOutcome,
     PendingVisibility,
     PhaseTransition,
+    TimeoutBehavior,
     TurnMode,
     TurnPolicy,
     ValidationResult,
@@ -61,11 +62,13 @@ from server.games.space_impostor.schema import (
     LastWordsPayload,
     MAX_IMPOSTOR_CHAT_CHARS,
     MAX_LAST_WORDS_CHARS,
+    MAX_POST_GAME_COMMENT_CHARS,
     MAX_PUBLIC_SPEECH_CHARS,
     MAX_WHISPER_CHARS,
     MENTAL_MODEL_SCHEMA,
     MeetingSpeechPayload,
     MeetingVotePayload,
+    PostGameChatPayload,
     build_config_json_schema,
     build_manifest_presets,
     normalize_config,
@@ -278,6 +281,9 @@ class SpaceImpostorPlugin:
             "pending_last_words_seat_id": None,
             "jester_winner_seat_id": None,
             "max_round_reached": False,
+            "pending_outcome": None,
+            "post_game_comments": [],
+            "post_game_done": False,
             "outcome": None,
         }
 
@@ -434,6 +440,15 @@ class SpaceImpostorPlugin:
                 pending_visibility=PendingVisibility.PUBLIC,
             )
 
+        if phase == "post_game_chat":
+            return TurnPolicy(
+                mode=TurnMode.SIMULTANEOUS,
+                expected_seats=list(state["seat_order"]),
+                pending_visibility=PendingVisibility.PUBLIC,
+                timeout_sec=60,
+                timeout_behavior=TimeoutBehavior.AUTO_FALLBACK,
+            )
+
         return TurnPolicy(
             mode=TurnMode.SYSTEM_AUTO,
             expected_seats=[],
@@ -441,7 +456,9 @@ class SpaceImpostorPlugin:
         )
 
     def get_exited_seats(self, state: dict[str, Any]) -> list[str]:
-        """Dead seats with no pending last_words exit permanently to save tokens."""
+        """Dead seats with no pending last_words exit permanently to save tokens (unless After-Party is enabled)."""
+        if state.get("config", {}).get("enable_post_game_chat", False) and state.get("phase_id") != "game_over":
+            return []
         pending_lw = state.get("pending_last_words_seat_id")
         seats = state["seats"]
         return [
@@ -477,6 +494,8 @@ class SpaceImpostorPlugin:
             return [self._build_meeting_vote_spec(state, seat_id)]
         if phase == "last_words":
             return [self._build_last_words_spec(state, seat_id)]
+        if phase == "post_game_chat":
+            return [self._build_post_game_chat_spec(state, seat_id)]
         return []
 
     def _build_action_phase_spec(self, state: dict[str, Any], seat_id: str) -> ActionSpec:
@@ -876,6 +895,32 @@ class SpaceImpostorPlugin:
             examples=[{"public_speech": "你们投错人了，仔细复盘刚才是谁一直在带节奏！"}],
         )
 
+    def _build_post_game_chat_spec(self, state: dict[str, Any], seat_id: str) -> ActionSpec:
+        seat = state["seats"][seat_id]
+        role_zh = get_role_spec(seat["role"]).display_name
+        return ActionSpec(
+            action_type="post_game_chat",
+            label="赛后摊牌茶话会感言",
+            description=(
+                f"胜负已分，全员真实身份已揭晓（你是【{role_zh}】）。"
+                "请用 40~160 字卸下伪装，真实复盘、锐评或吐槽刚才对手与队友的操作！"
+            ),
+            params_schema={
+                "type": "object",
+                "required": ["comment"],
+                "additionalProperties": False,
+                "properties": {
+                    "comment": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_POST_GAME_COMMENT_CHARS,
+                        "description": "赛后摊牌复盘或吐槽发言（≤180字）。",
+                    }
+                },
+            },
+            examples=[{"comment": f"不装了摊牌了！这局我是{role_zh}，刚才那波博弈太刺激了，大家打得漂亮！"}],
+        )
+
     def validate_action(
         self,
         state: dict[str, Any],
@@ -900,6 +945,8 @@ class SpaceImpostorPlugin:
             return self._validate_meeting_vote(state, seat_id, action)
         if phase == "last_words":
             return self._validate_last_words(state, seat_id, action)
+        if phase == "post_game_chat":
+            return self._validate_post_game_chat(action)
 
         return ValidationResult(
             ok=False,
@@ -1011,6 +1058,13 @@ class SpaceImpostorPlugin:
 
         if room_action == "do_task":
             if not self._has_doable_task_in_room(state, seat_id, move_to):
+                if self._personal_tasks_blocked_by_blackout(state):
+                    return ValidationResult(
+                        ok=False,
+                        error_code=ErrorCode.ERR_ILLEGAL_GAME_MOVE.value,
+                        reason="当前全船断电(lights_out)，普通个人任务已冻结，无法执行 do_task。",
+                        hint="请先前往电力室 'electrical' 执行 fix_sabotage 修复照明，或改为 room_action='idle'。",
+                    )
                 return ValidationResult(
                     ok=False,
                     error_code=ErrorCode.ERR_ILLEGAL_GAME_MOVE.value,
@@ -1304,6 +1358,32 @@ class SpaceImpostorPlugin:
             )
         return ValidationResult(ok=True)
 
+    def _validate_post_game_chat(self, action: ActionInput) -> ValidationResult:
+        if action.action_type != "post_game_chat":
+            return ValidationResult(
+                ok=False,
+                error_code=ErrorCode.ERR_INVALID_ACTION_SCHEMA.value,
+                reason=f"post_game_chat 阶段仅接受 action_type='post_game_chat'，收到 '{action.action_type}'。",
+                hint="请提交 action_type='post_game_chat' 与 comment。",
+            )
+        try:
+            payload = PostGameChatPayload.model_validate(action.payload)
+        except ValidationError as exc:
+            return ValidationResult(
+                ok=False,
+                error_code=ErrorCode.ERR_INVALID_ACTION_SCHEMA.value,
+                reason=f"post_game_chat payload 格式非法：{exc.errors()[0]['msg']}",
+                hint="请提供非空 comment 字符串。",
+            )
+        if not payload.comment.strip():
+            return ValidationResult(
+                ok=False,
+                error_code=ErrorCode.ERR_INVALID_ACTION_SCHEMA.value,
+                reason="赛后感言 comment 不能为空。",
+                hint="请输入简短赛后复盘或吐槽。",
+            )
+        return ValidationResult(ok=True)
+
     def default_action(self, state: dict[str, Any], seat_id: str) -> ActionInput:
         phase = state["phase_id"]
         if phase == "action_phase":
@@ -1334,6 +1414,12 @@ class SpaceImpostorPlugin:
             return ActionInput(
                 action_type="last_words",
                 payload={"public_speech": "（沉默地被弹出气闸。）"},
+            )
+        if phase == "post_game_chat":
+            role_zh = get_role_spec(state["seats"][seat_id]["role"]).display_name
+            return ActionInput(
+                action_type="post_game_chat",
+                payload={"comment": f"这局我是【{role_zh}】，节奏很紧凑，下局再来较量！"},
             )
         return ActionInput(action_type="noop", payload={})
 
@@ -1711,7 +1797,62 @@ class SpaceImpostorPlugin:
             return self._resolve_action_phase(state, actions, ctx)
         if phase == "meeting_vote":
             return self._resolve_meeting_vote(state, actions)
+        if phase == "post_game_chat":
+            return self._resolve_post_game_chat(state, actions)
         raise ValueError(f"resolve_batch is not supported in phase '{phase}'.")
+
+    def _resolve_post_game_chat(
+        self,
+        state: dict[str, Any],
+        actions: dict[str, ActionInput],
+    ) -> StepResult:
+        new_state = copy.deepcopy(state)
+        events: list[DomainEventDraft] = []
+        comments: list[dict[str, Any]] = []
+
+        for sid in new_state["seat_order"]:
+            act = actions.get(sid)
+            if act is None or not self.validate_action(state, sid, act).ok:
+                act = self.default_action(state, sid)
+            raw_comment = truncate_text(str(act.payload.get("comment", "")), MAX_POST_GAME_COMMENT_CHARS) or "（微笑点头致意）"
+            seat_obj = new_state["seats"][sid]
+            role_id = seat_obj["role"]
+            role_zh = get_role_spec(role_id).display_name
+            entry = {
+                "seat_id": sid,
+                "name": seat_obj["name"],
+                "role": role_id,
+                "role_name": role_zh,
+                "faction": seat_obj["faction"],
+                "alive_at_end": bool(seat_obj["alive"]),
+                "comment": raw_comment,
+            }
+            comments.append(entry)
+            status_tag = "存活" if seat_obj["alive"] else "阵亡"
+            events.append(
+                DomainEventDraft(
+                    event_type="game.post_game_comment",
+                    visibility=VisibilityScope(scope="public"),
+                    actor_seat_id=sid,
+                    payload=entry,
+                    summary_text=f"🎤 {seat_obj['name']}【{role_zh}·{status_tag}】：「{raw_comment}」",
+                )
+            )
+
+        new_state["post_game_comments"] = comments
+        new_state["post_game_done"] = True
+        pending_raw = new_state.get("pending_outcome")
+        if pending_raw is not None:
+            outcome = GameOutcome.model_validate(pending_raw)
+        else:
+            outcome = self._compute_raw_outcome(new_state) or GameOutcome(
+                winner_seats=[],
+                winner_factions=[],
+                reason="对局结束。",
+                scores={sid: 0.0 for sid in new_state["seat_order"]},
+                summary_stats={},
+            )
+        return self._finalize_game_over(new_state, outcome, events)
 
     def _resolve_meeting_vote(
         self,
@@ -2859,7 +3000,11 @@ class SpaceImpostorPlugin:
     # ========================================================================
 
     def render_view(self, state: dict[str, Any], viewer: str) -> ViewProjection:
-        is_game_over = state["phase_id"] == "game_over" or state.get("outcome") is not None
+        is_game_over = (
+            state["phase_id"] in {"game_over", "post_game_chat"}
+            or state.get("outcome") is not None
+            or state.get("pending_outcome") is not None
+        )
         seats = state["seats"]
         seat_order = state["seat_order"]
 
@@ -2925,11 +3070,11 @@ class SpaceImpostorPlugin:
                 sid: {"role": seats[sid]["role"], "faction": seats[sid]["faction"]}
                 for sid in seat_order
             }
-            raw_outcome = state.get("outcome")
+            raw_outcome = state.get("outcome") or state.get("pending_outcome")
             if raw_outcome is not None:
                 public_outcome = copy.deepcopy(raw_outcome)
             else:
-                computed = self.check_outcome(state)
+                computed = self._compute_raw_outcome(state)
                 if computed is not None:
                     public_outcome = computed.model_dump(mode="json")
 
@@ -2954,6 +3099,7 @@ class SpaceImpostorPlugin:
             meeting_public=meeting_pub,
             final_roles=final_roles,
             outcome=public_outcome,
+            post_game_comments=list(state.get("post_game_comments", [])) or None,
         ).model_dump(mode="json")
 
         if viewer == "god":
@@ -3177,7 +3323,11 @@ class SpaceImpostorPlugin:
     def check_outcome(self, state: dict[str, Any]) -> GameOutcome | None:
         if state.get("outcome") is not None:
             return GameOutcome.model_validate(state["outcome"])
+        if state.get("phase_id") == "post_game_chat":
+            return None
+        return self._compute_raw_outcome(state)
 
+    def _compute_raw_outcome(self, state: dict[str, Any]) -> GameOutcome | None:
         seats = state["seats"]
         seat_order = state["seat_order"]
         impostors_all = [sid for sid in seat_order if seats[sid]["role"] == "impostor"]
@@ -3320,11 +3470,41 @@ class SpaceImpostorPlugin:
         events: list[DomainEventDraft],
     ) -> StepResult:
         new_state["pending_last_words_seat_id"] = None
+        for sid in new_state["seat_order"]:
+            new_state["seats"][sid]["role_confirmed"] = True
+
+        if new_state.get("config", {}).get("enable_post_game_chat", False) and not new_state.get("post_game_done", False):
+            new_state["pending_outcome"] = outcome.model_dump(mode="json")
+            new_state["phase_id"] = "post_game_chat"
+            new_state["phase_label"] = "赛后全员摊牌茶话会"
+            events.append(
+                DomainEventDraft(
+                    event_type="game.after_party_started",
+                    visibility=VisibilityScope(scope="public"),
+                    payload={
+                        "win_code": outcome.summary_stats.get("win_code"),
+                        "winner_seats": outcome.winner_seats,
+                        "winner_factions": outcome.winner_factions,
+                        "reason": outcome.reason,
+                        "roles": outcome.summary_stats.get("roles", {}),
+                    },
+                    summary_text=f"🎉 胜负已分：{outcome.reason} —— 全员真实身份揭晓，开启赛后摊牌茶话会！",
+                )
+            )
+            return StepResult(
+                state=new_state,
+                events=events,
+                next_phase=PhaseTransition(
+                    round_no=int(new_state["round_no"]),
+                    phase_id="post_game_chat",
+                    phase_label="赛后全员摊牌茶话会",
+                ),
+                outcome=None,
+            )
+
         new_state["outcome"] = outcome.model_dump(mode="json")
         new_state["phase_id"] = "game_over"
         new_state["phase_label"] = "对局结算"
-        for sid in new_state["seat_order"]:
-            new_state["seats"][sid]["role_confirmed"] = True
 
         events.append(
             DomainEventDraft(
@@ -3380,25 +3560,36 @@ class SpaceImpostorPlugin:
         return ROOMS[seat["room"]].vent_net is not None
 
     @staticmethod
-    def _has_doable_task_in_room(state: dict[str, Any], seat_id: str, room_id: str) -> bool:
+    def _personal_tasks_blocked_by_blackout(state: dict[str, Any]) -> bool:
+        sab = state.get("active_sabotage")
+        return bool(
+            state.get("config", {}).get("blackout_blocks_tasks", False)
+            and sab is not None
+            and sab.get("type") == "lights_out"
+        )
+
+    @classmethod
+    def _has_doable_task_in_room(cls, state: dict[str, Any], seat_id: str, room_id: str) -> bool:
         seat = state["seats"][seat_id]
         if not get_role_spec(seat["role"]).counts_toward_tasks:
             return False
-        for t in seat["personal_tasks"]:
-            if not t["completed"] and t["room"] == room_id:
-                return True
+        if not cls._personal_tasks_blocked_by_blackout(state):
+            for t in seat["personal_tasks"]:
+                if not t["completed"] and t["room"] == room_id:
+                    return True
         return len(state["shared_overflow_tasks"].get(room_id, [])) > 0
 
-    @staticmethod
+    @classmethod
     def _consume_one_task(
-        state: dict[str, Any], seat_id: str, room_id: str
+        cls, state: dict[str, Any], seat_id: str, room_id: str
     ) -> dict[str, Any] | None:
         seat = state["seats"][seat_id]
-        # 1. Prefer personal task in room
-        for t in seat["personal_tasks"]:
-            if not t["completed"] and t["room"] == room_id:
-                t["completed"] = True
-                return t
+        # 1. Prefer personal task in room (unless frozen by blackout_blocks_tasks)
+        if not cls._personal_tasks_blocked_by_blackout(state):
+            for t in seat["personal_tasks"]:
+                if not t["completed"] and t["room"] == room_id:
+                    t["completed"] = True
+                    return t
         # 2. Fallback to shared emergency overflow pool in room
         pool: list[dict[str, Any]] = state["shared_overflow_tasks"].get(room_id, [])
         if pool:

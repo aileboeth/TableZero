@@ -21,7 +21,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from server.api.deps import AppContext, is_loopback_host
+from server.api.deps import (
+    AppContext,
+    is_loopback_host,
+    is_valid_host_header,
+    is_valid_ws_origin,
+    resolve_request_base_url,
+)
 from server.api.routes_god import router as god_router
 from server.api.routes_lobby import router as lobby_router
 from server.api.routes_replay import router as replay_router
@@ -263,6 +269,71 @@ def find_available_port(
     raise RuntimeError(f"No available port found in range {host}:{start}-{end}.")
 
 
+class _LoopbackHostGuardMiddleware:
+    """Outermost ASGI guard blocking DNS-rebinding Host headers & cross-origin WS upgrades."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        client_tuple = scope.get("client")
+        client_host = str(client_tuple[0]) if client_tuple else None
+        raw_headers: list[tuple[bytes, bytes]] = scope.get("headers") or []
+
+        host_values: list[str] = []
+        origin_values: list[str] = []
+        decode_error = False
+        for k, v in raw_headers:
+            k_low = k.lower()
+            if k_low == b"host":
+                try:
+                    host_values.append(v.decode("latin-1"))
+                except UnicodeDecodeError:
+                    decode_error = True
+            elif k_low == b"origin":
+                try:
+                    origin_values.append(v.decode("latin-1"))
+                except UnicodeDecodeError:
+                    decode_error = True
+
+        host_ok = (
+            not decode_error
+            and len(host_values) == 1
+            and is_valid_host_header(host_values[0], client_host=client_host)
+        )
+        if not host_ok:
+            if scope_type == "http":
+                resp = JSONResponse(
+                    status_code=400,
+                    content={
+                        "error_code": "ERR_INVALID_HOST",
+                        "message": "Invalid Host header: only local loopback (127.0.0.1, localhost, [::1]) is allowed.",
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+            ws = WebSocket(scope, receive, send)
+            await ws.close(code=4003, reason="Invalid Host header")
+            return
+
+        if scope_type == "websocket" and origin_values:
+            origin_ok = len(origin_values) == 1 and is_valid_ws_origin(
+                origin_values[0],
+                client_host=client_host,
+            )
+            if not origin_ok:
+                ws = WebSocket(scope, receive, send)
+                await ws.close(code=4003, reason="Invalid WebSocket Origin")
+                return
+
+        await self.app(scope, receive, send)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -348,7 +419,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.dev_cors_origins,
-        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -371,6 +442,9 @@ def create_app(
             logger.info("%s %s -> %d", request.method, safe_target, response.status_code)
         return response
 
+    # Registered after CORSMiddleware & redacting_access_middleware so it wraps outermost
+    app.add_middleware(_LoopbackHostGuardMiddleware)
+
     @app.exception_handler(ArenaError)
     async def arena_error_handler(_request: Request, exc: ArenaError) -> JSONResponse:
         if exc.http_status >= 500:
@@ -380,13 +454,11 @@ def create_app(
     # Health check (clean, zero secrets leaked)
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
-        host = request.url.hostname or cfg.host
-        port = request.url.port or cfg.port
         return {
             "ok": True,
             "status": "ok",
             "version": "0.1.0",
-            "base_url": f"{request.url.scheme}://{host}:{port}",
+            "base_url": resolve_request_base_url(request, cfg),
             "cli_path": str(cfg.cli_script_path),
             "log_file": str(cfg.server_log_path),
             "games_count": len(plugin_registry.list_game_ids()),
@@ -409,6 +481,12 @@ def create_app(
         last_seq: int = 0,
     ) -> None:
         client_host = websocket.client.host if websocket.client else None
+        if not is_valid_host_header(websocket.headers.get("host"), client_host=client_host):
+            await websocket.close(code=4003, reason="Invalid Host header")
+            return
+        if not is_valid_ws_origin(websocket.headers.get("origin"), client_host=client_host):
+            await websocket.close(code=4003, reason="Invalid WebSocket Origin")
+            return
 
         if role not in ("god", "seat"):
             await websocket.close(code=4003, reason="Invalid role")
@@ -481,6 +559,7 @@ def create_app(
                             "seat_id": th.get("seat_id", ""),
                             "inner_thought": th.get("inner_thought", ""),
                             "thought": th.get("thought", th.get("inner_thought", "")),
+                            "reasoning_text": th.get("reasoning_text"),
                             "mental_model": th.get("mental_model"),
                             "timestamp": th.get("timestamp", ""),
                         },
@@ -537,7 +616,10 @@ def _mount_spa_routes(app: FastAPI, cfg: Settings) -> None:
             )
         html_text = index_file.read_text(encoding="utf-8")
         client_host = request.client.host if request.client else None
-        if is_loopback_host(client_host):
+        if is_loopback_host(client_host) and is_valid_host_header(
+            request.headers.get("host"),
+            client_host=client_host,
+        ):
             token_js = json.dumps(cfg.god_token)
             inject = f"<script>window.__TABLEZERO_GOD_TOKEN__={token_js};</script>"
             if "</head>" in html_text:

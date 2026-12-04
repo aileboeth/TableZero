@@ -3,13 +3,14 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../api/client";
 import { useManifest } from "../api/hooks";
 import type { AdapterType, MatchSummary, SeatInfo, SeatPromptBundle } from "../api/types";
-import { ADAPTERS, PALETTE, SEAT_NAMES, adapterMeta, botDelay } from "../constants";
+import { ADAPTERS, BRAND_PRESETS, PALETTE, SEAT_NAMES, adapterMeta, botDelay, brandNameFromModel, isPlaceholderName, uniqueName, type BrandPreset } from "../constants";
 import { PromptsDialog } from "../panels/PromptsDialog";
 import { useVaultKeys } from "../panels/KeysDialog";
 import { go, rememberSeatTokens } from "../router";
 import { getStage } from "../stage/registry";
 import { Avatar, useToast } from "../ui/kit";
-import { Btn, Cascade, CascadeItem, Chip, Odometer, Segmented, Toggle, spring } from "../ui/motion";
+import { ApiModelFields, rememberApiEndpoint, type ReasoningEffort } from "../ui/ApiModelFields";
+import { Btn, Cascade, CascadeItem, Odometer, Segmented, Toggle, spring } from "../ui/motion";
 import { SchemaForm } from "../ui/SchemaForm";
 
 interface SeatDraft {
@@ -23,11 +24,18 @@ interface SeatDraft {
   base_url: string;
   key_ref: string;
   inline_key: string;
+  reasoning_effort: ReasoningEffort;
+  /** brand chip currently applied (visual only) */
+  brand: string | null;
+  /** name was set automatically → keep following the model as it is typed */
+  autoName: boolean;
 }
 
 let seatKey = 1;
 const draft = (i: number, t: AdapterType = "rule_bot"): SeatDraft => ({
   key: seatKey++,
+  brand: null,
+  autoName: true,
   display_name: SEAT_NAMES[i % SEAT_NAMES.length],
   avatar_color: PALETTE[i % PALETTE.length],
   adapter_type: t,
@@ -37,6 +45,7 @@ const draft = (i: number, t: AdapterType = "rule_bot"): SeatDraft => ({
   base_url: "",
   key_ref: "",
   inline_key: "",
+  reasoning_effort: "default",
 });
 
 export function GameSetup({ gameId }: { gameId: string }) {
@@ -55,17 +64,64 @@ export function GameSetup({ gameId }: { gameId: string }) {
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<{ match: MatchSummary; prompts: Record<string, SeatPromptBundle>; tokens: Record<string, string> } | null>(null);
 
+  // the game's recommended live defaults, limited to keys this manifest really declares
+  const liveDefaults = (presetConfig: Record<string, unknown>) => {
+    const props = m?.config_schema?.properties ?? {};
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(stage?.setupDefaults ?? {})) if (k in props && presetConfig[k] !== v) out[k] = v;
+    return out;
+  };
+
   // first manifest arrival → pick a preset matching seat count
   useEffect(() => {
     if (!m || presetId) return;
     const p = m.presets.find((x) => x.recommended_players === seats.length) ?? m.presets[0];
     if (p) setPresetId(p.id);
+    setOverrides(liveDefaults(p?.config ?? {}));
     if (seats.length < m.min_players || seats.length > m.max_players) resize(Math.min(m.max_players, Math.max(m.min_players, seats.length)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [m]);
 
   const preset = m?.presets.find((p) => p.id === presetId) ?? null;
   const config = useMemo(() => ({ ...(preset?.config ?? {}), ...overrides }), [preset, overrides]);
+
+  /** model / label typed while the name is still a placeholder (or auto-set) → follow it */
+  const patchModel = (k: number, v: Partial<SeatDraft>) =>
+    setSeats((cur) =>
+      cur.map((s) => {
+        if (s.key !== k) return s;
+        const next = { ...s, ...v };
+        if (next.autoName || isPlaceholderName(next.display_name)) {
+          const brand = brandNameFromModel(next.model || next.model_label);
+          if (brand) {
+            const taken = cur.filter((x) => x.key !== k).map((x) => x.display_name);
+            next.display_name = uniqueName(brand, taken);
+            next.autoName = true;
+          }
+        }
+        return next;
+      }),
+    );
+
+  const applyBrand = (k: number, b: BrandPreset) =>
+    setSeats((cur) =>
+      cur.map((s) => {
+        if (s.key !== k) return s;
+        const taken = cur.filter((x) => x.key !== k).map((x) => x.display_name);
+        return {
+          ...s,
+          brand: b.id,
+          autoName: true,
+          display_name: uniqueName(b.display_name, taken),
+          avatar_color: b.color,
+          adapter_type: b.adapter_type,
+          model_label: b.model_label ?? (s.brand === b.id ? s.model_label : ""),
+          provider: b.provider ?? s.provider,
+          base_url: b.base_url ?? "",
+          model: s.brand === b.id ? s.model : "",
+        };
+      }),
+    );
 
   function resize(n: number) {
     setSeats((cur) => (n > cur.length ? [...cur, ...Array.from({ length: n - cur.length }, (_, i) => draft(cur.length + i))] : cur.slice(0, n)));
@@ -95,6 +151,8 @@ export function GameSetup({ gameId }: { gameId: string }) {
             if (s.base_url) adapter_config.base_url = s.base_url;
             if (s.key_ref) adapter_config.api_key_ref = s.key_ref;
             if (s.inline_key) adapter_config.inline_api_key = s.inline_key;
+            if (s.reasoning_effort && s.reasoning_effort !== "default") adapter_config.reasoning_effort = s.reasoning_effort;
+            rememberApiEndpoint({ provider: s.provider, base_url: s.base_url, key_ref: s.key_ref });
           }
           return {
             display_name: s.display_name || "无名",
@@ -182,7 +240,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
                           <motion.button
                             onClick={() => {
                               setPresetId(p.id);
-                              setOverrides({});
+                              setOverrides(liveDefaults(p.config));
                               if (p.recommended_players !== seats.length) resize(p.recommended_players);
                             }}
                             whileTap={{ scale: 0.97 }}
@@ -292,7 +350,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
                           exit={{ opacity: 0, x: 30, transition: { duration: 0.16 } }}
                           transition={spring.cascade}
                         >
-                          <SeatEditor s={s} index={i} patch={(v) => patch(s.key, v)} vaultKeys={keys.map((k) => k.key_ref)} />
+                          <SeatEditor s={s} index={i} patch={(v) => patch(s.key, v)} patchModel={(v) => patchModel(s.key, v)} onBrand={(b) => applyBrand(s.key, b)} vaultKeys={keys.map((k) => k.key_ref)} />
                         </motion.div>
                       ))}
                     </AnimatePresence>
@@ -382,7 +440,22 @@ function Block({ title, note, right, children }: { title: string; note?: string;
   );
 }
 
-function SeatEditor({ s, index, patch, vaultKeys }: { s: SeatDraft; index: number; patch: (v: Partial<SeatDraft>) => void; vaultKeys: string[] }) {
+function SeatEditor({
+  s,
+  index,
+  patch,
+  patchModel,
+  onBrand,
+  vaultKeys,
+}: {
+  s: SeatDraft;
+  index: number;
+  patch: (v: Partial<SeatDraft>) => void;
+  patchModel: (v: Partial<SeatDraft>) => void;
+  onBrand: (b: BrandPreset) => void;
+  vaultKeys: string[];
+}) {
+  const brand = BRAND_PRESETS.find((b) => b.id === s.brand);
   return (
     <motion.div layout className="panel" style={{ padding: 12, borderRadius: 18 }} transition={spring.fluid}>
       <div className="row" style={{ gap: 10 }}>
@@ -395,7 +468,7 @@ function SeatEditor({ s, index, patch, vaultKeys }: { s: SeatDraft; index: numbe
         >
           <Avatar name={s.display_name} color={s.avatar_color} />
         </motion.button>
-        <input className="input" style={{ width: 120, padding: "7px 10px" }} value={s.display_name} onChange={(e) => patch({ display_name: e.target.value })} />
+        <input className="input" style={{ width: 120, padding: "7px 10px" }} value={s.display_name} onChange={(e) => patch({ display_name: e.target.value, autoName: false })} />
         <div className="grow" style={{ overflowX: "auto" }}>
           <Segmented
             id={`ad-${s.key}`}
@@ -408,39 +481,61 @@ function SeatEditor({ s, index, patch, vaultKeys }: { s: SeatDraft; index: numbe
           #{index + 1}
         </span>
       </div>
+      {/* one-click real names: binds name, colour and controller in one go */}
+      <div className="row wrap" style={{ gap: 5, marginTop: 10 }}>
+        {BRAND_PRESETS.map((b) => {
+          const on = s.brand === b.id;
+          return (
+            <motion.button
+              key={b.id}
+              whileTap={{ scale: 0.94 }}
+              transition={spring.bouncy}
+              onClick={() => onBrand(b)}
+              title={`${b.display_name} · ${adapterMeta(b.adapter_type).label}${b.model_label ? ` · ${b.model_label}` : ""}`}
+              className="row"
+              style={{
+                gap: 5,
+                height: 24,
+                padding: "0 9px 0 7px",
+                borderRadius: 999,
+                cursor: "pointer",
+                fontSize: 11.5,
+                border: `1px solid ${on ? b.color : "var(--line)"}`,
+                background: on ? `${b.color}14` : "var(--surface)",
+                color: "var(--tx-0)",
+                fontWeight: on ? 600 : 450,
+              }}
+            >
+              <i className="dot" style={{ color: b.color, width: 7, height: 7 }} />
+              {b.display_name}
+            </motion.button>
+          );
+        })}
+      </div>
       <AnimatePresence initial={false} mode="popLayout">
         {s.adapter_type === "api_hosted" && (
           <motion.div key="api" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={spring.fluid} style={{ overflow: "hidden" }}>
-            <div className="col" style={{ gap: 10, paddingTop: 12 }}>
-              <div className="row wrap" style={{ gap: 6 }}>
-                {(["openai_compatible", "anthropic", "gemini"] as const).map((p) => (
-                  <Chip key={p} active={s.provider === p} layoutGroup={`prov-${s.key}`} onClick={() => patch({ provider: p })}>
-                    {p === "openai_compatible" ? "OpenAI 兼容" : p === "anthropic" ? "Anthropic" : "Gemini"}
-                  </Chip>
-                ))}
-              </div>
-              <div className="row" style={{ gap: 8 }}>
-                <input className="input" placeholder="模型，如 grok-3-mini" value={s.model} onChange={(e) => patch({ model: e.target.value })} />
-                <input className="input" placeholder="Base URL（可空）" value={s.base_url} onChange={(e) => patch({ base_url: e.target.value })} />
-              </div>
-              <div className="row" style={{ gap: 8 }}>
-                <select className="select" value={s.key_ref} onChange={(e) => patch({ key_ref: e.target.value })} style={{ maxWidth: 220 }}>
-                  <option value="">密钥：自动 / 环境变量</option>
-                  {vaultKeys.map((k) => (
-                    <option key={k} value={k}>
-                      {k}
-                    </option>
-                  ))}
-                </select>
-                <input className="input mono" type="password" placeholder="或直接粘贴 Key（只进内存）" value={s.inline_key} onChange={(e) => patch({ inline_key: e.target.value })} autoComplete="off" />
-              </div>
-            </div>
+            <ApiModelFields
+              uid={s.key}
+              value={{
+                provider: s.provider,
+                model: s.model,
+                base_url: s.base_url,
+                key_ref: s.key_ref,
+                inline_key: s.inline_key,
+                reasoning_effort: s.reasoning_effort,
+              }}
+              vaultKeys={vaultKeys}
+              modelHint={brand?.model_hint}
+              onChange={(v) => patch(v)}
+              onModelChange={(model) => patchModel({ model })}
+            />
           </motion.div>
         )}
         {(s.adapter_type === "cli" || s.adapter_type === "mcp") && (
           <motion.div key="cli" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={spring.fluid} style={{ overflow: "hidden" }}>
             <div className="row" style={{ gap: 8, paddingTop: 12 }}>
-              <input className="input" placeholder="标注模型（显示用），如 Claude Code · Opus" value={s.model_label} onChange={(e) => patch({ model_label: e.target.value })} />
+              <input className="input" placeholder="标注模型（显示用），如 Claude Code · Opus" value={s.model_label} onChange={(e) => patchModel({ model_label: e.target.value })} />
             </div>
             <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
               {adapterMeta(s.adapter_type).desc}

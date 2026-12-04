@@ -4,7 +4,8 @@ import type { FeedState } from "../api/matchFeed";
 import type { SeatInfo, ViewProjection } from "../api/types";
 import { PRESENCE, STREAM_STAGE, adapterMeta } from "../constants";
 import type { StagePlugin } from "../stage/registry";
-import { Avatar, fmtDuration, fmtTokens, useNow } from "../ui/kit";
+import { useSpeakingSeat } from "../ui/audio";
+import { Avatar, SpeakingWave, fmtDuration, fmtTokens, useNow } from "../ui/kit";
 import { spring } from "../ui/motion";
 
 export function SeatRail({
@@ -27,6 +28,7 @@ export function SeatRail({
   viewer: string;
 }) {
   const now = useNow(500);
+  const speakingSeat = useSpeakingSeat();
   return (
     <div className="col" style={{ gap: 8 }}>
       {seats.map((s) => {
@@ -39,7 +41,11 @@ export function SeatRail({
         const prog = feed.progress[s.seat_id];
         const stats = feed.seatStats[s.seat_id] ?? s.stats;
         const since = pr?.thinking_since_ms ?? (expected && !submitted ? feed.turn?.opened_at_ms : null);
-        const elapsed = since && (state === "thinking" || state === "waiting_action") ? (now - since) / 1000 : null;
+        const busy = state === "thinking" || state === "waiting_action";
+        // prefer the server's own stopwatch (keeps ticking between frames), else our clock
+        const elapsed = !busy ? null : prog ? prog.elapsed_sec + Math.max(0, now - prog.at_ms) / 1000 : since ? Math.max(0, now - since) / 1000 : null;
+        const tps = prog?.estimated_tps ?? pr?.estimated_tps ?? null;
+        const isSpeaking = speakingSeat === s.seat_id;
         const tags = plugin?.seatTags?.(view, s.seat_id, viewer) ?? [];
         const facts = plugin?.seatMeta?.(view, s.seat_id, viewer) ?? [];
         const isFocus = focus === s.seat_id;
@@ -111,8 +117,14 @@ export function SeatRail({
               <span className="pill" style={{ color: meta.color, borderColor: `${meta.color}44`, background: `${meta.color}14` }}>
                 <i className={`dot ${meta.pulse ? "pulse" : ""}`} />
                 {meta.label}
-                {elapsed != null && <span className="num mono" style={{ opacity: 0.8 }}>{fmtDuration(elapsed)}</span>}
+                {elapsed != null && <span className="num mono" style={{ opacity: 0.85 }}>· {fmtDuration(elapsed)}</span>}
+                {state === "thinking" && tps ? <span className="num mono" style={{ opacity: 0.65 }}>· {tps.toFixed(0)} tok/s</span> : null}
               </span>
+              {isSpeaking && (
+                <span className="pill" style={{ gap: 6 }}>
+                  <SpeakingWave color={s.avatar_color} /> 播报中
+                </span>
+              )}
               {expected && !submitted && state !== "thinking" && state !== "waiting_action" && <span className="pill warn">待交</span>}
               {tags.map((t, i) => (
                 <span key={i} className={`pill ${t.tone === "muted" ? "" : t.tone}`}>
@@ -129,7 +141,6 @@ export function SeatRail({
               <div className="row mono" style={{ gap: 10, marginTop: 6, fontSize: 11, color: "var(--tx-2)" }}>
                 <span>{STREAM_STAGE[prog?.stage ?? pr?.stream_stage ?? "idle"]}</span>
                 <span>{fmtTokens(prog?.stream_chars ?? pr?.stream_chars ?? 0)} 字</span>
-                {(prog?.estimated_tps ?? pr?.estimated_tps) ? <span>{(prog?.estimated_tps ?? pr?.estimated_tps ?? 0).toFixed(1)} tok/s</span> : null}
               </div>
             )}
             {pr?.error_message && (

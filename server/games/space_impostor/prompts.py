@@ -70,6 +70,13 @@ def render_rules_prompt(
         ]
         roster_block = f"\n【本桌座位】\n{', '.join(seat_items)}\n"
 
+    sab_extra = "，且关灯期间普通个人任务暂停（须先修灯）" if config.get("blackout_blocks_tasks") else ""
+    after_party_note = (
+        " | 赛后茶话会=开启（终局全员亮底牌发表复盘吐槽）"
+        if config.get("enable_post_game_chat")
+        else ""
+    )
+
     return (
         "你是太空推理游戏《星舟号：谁是内鬼》(space_impostor) 的参赛玩家。\n"
         f"{roster_block}\n"
@@ -83,8 +90,8 @@ def render_rules_prompt(
         f"- 启用职业: {' / '.join(enabled_roles)} | 内鬼数量: {impostors} | 阵亡好人未完任务自动转入对应房间应急共享池。\n"
         f"- 任务配置: 每位好人 {tasks_per_crew} 步任务；医疗室(medbay)生物特征扫描在亮灯环境下可被当回合同房存活者目击自证(witnessed_medbay_scan)。\n"
         f"- 冷却参数: 初始刀CD={kill_init}（首回合安全期禁刀）, 常规刀CD={kill_cd}, 会后刀CD={post_meeting_cd}, 团队单回合刀上限={team_cap}, 破坏共享CD={sab_cd}。\n"
-        f"- 破坏规则: lights_out(关灯: 非内鬼同房仅见黑影数无名字，于 electrical 修1次恢复)；reactor_meltdown(反应堆熔毁: 倒计时归零内鬼胜，{reactor_rule})。\n"
-        f"- 会议配置: 驱逐亮身份={confirm_ejects} | 发言轮数={speak_rounds} | 焦点追问={cross_exam} | 遗言={last_words} | 最大行动回合={max_rounds}。\n\n"
+        f"- 破坏规则: lights_out(关灯: 非内鬼同房仅见黑影数无名字{sab_extra}，于 electrical 修1次恢复)；reactor_meltdown(反应堆熔毁: 倒计时归零内鬼胜，{reactor_rule})。\n"
+        f"- 会议配置: 驱逐亮身份={confirm_ejects} | 发言轮数={speak_rounds} | 焦点追问={cross_exam} | 遗言={last_words}{after_party_note} | 最大行动回合={max_rounds}。\n\n"
         "【三、行动回合 7 步确定性结算顺序（务必牢记）】\n"
         "1. 离房前低语(whisper, ≤80字, 仅回合初同房存活者听到) & 内鬼私聊(impostor_chat)。\n"
         "2. 起始同房伏击拦截(kill / sheriff_shoot): 必须 move_mode='stay' 且目标回合初与你同房；伏击先于所有位移/钻管生效，被击杀者当回合计划全部作废！\n"

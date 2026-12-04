@@ -1,5 +1,5 @@
 import type { DomainEvent, ViewProjection } from "../../shell/api/types";
-import type { SeatTag } from "../../shell/stage/registry";
+import type { EventCue, SeatTag } from "../../shell/stage/registry";
 
 export const GAME_ID = "space_impostor";
 
@@ -53,6 +53,7 @@ export const LABELS = {
     meeting_speech: "圆桌发言",
     meeting_vote: "投票",
     last_words: "遗言",
+    post_game_chat: "赛后感言",
   },
   fields: {
     move_mode: "移动方式",
@@ -65,6 +66,7 @@ export const LABELS = {
     public_speech: "公开发言",
     challenge_target: "点名质询",
     vote_target: "投给",
+    comment: "赛后感言",
   },
   enums: {
     stay: "原地",
@@ -113,6 +115,40 @@ export function isDead(view: ViewProjection | null, sid: string): boolean {
   return !!view.public_board?.dead_seats?.some((d: any) => d.seat_id === sid);
 }
 
+/**
+ * Sound / voice for fresh live events. Everything an action round resolves (ambush, moves,
+ * sabotage, the meeting alarm, a game decided mid-round) is cued by the turn director in
+ * step with its beats, so those return undefined here.
+ */
+export function eventCue(e: DomainEvent): EventCue | undefined {
+  const t = e.event_type;
+  const p = e.payload ?? {};
+  const fromActionRound = e.phase_id === "action_phase";
+  switch (t) {
+    case "game.meeting_speech":
+      return { sfx: "stamp", line: { seatId: p.seat_id ?? e.actor_seat_id ?? "", text: p.public_speech ?? "", kind: "speech" } };
+    case "game.last_words":
+      return { line: { seatId: p.seat_id ?? e.actor_seat_id ?? "", text: p.public_speech ?? "", kind: "last_words" } };
+    case "game.meeting_tally":
+      return { sfx: p.ejected_seat_id ? "whoosh" : "stamp" };
+    case "game.meeting_started":
+      // Normal report_body / emergency_button transitions come from action_phase (stamped meeting_briefing)
+      // and are cued at Beat 4 by the turn director; god_force_meeting has its own cue below.
+      return undefined;
+    case "game.game_over":
+    case "game.after_party_started":
+      return fromActionRound ? undefined : { sfx: "chord" };
+    case "game.post_game_comment":
+      return { line: { seatId: p.seat_id ?? e.actor_seat_id ?? "", text: p.comment ?? "", kind: "comment" } };
+    case "game.god_blackout_surge":
+      return { sfx: "powerDown" };
+    case "game.god_force_meeting":
+      return { sfx: "siren" };
+    default:
+      return undefined;
+  }
+}
+
 // Tone only — the feed renders a coloured dot; no emoji.
 export function eventStyle(e: DomainEvent): { icon?: string; tone?: SeatTag["tone"] } | undefined {
   const t = e.event_type;
@@ -122,7 +158,8 @@ export function eventStyle(e: DomainEvent): { icon?: string; tone?: SeatTag["ton
   if (t === "game.sabotage_triggered") return { tone: "warn" };
   if (t === "game.sabotage_triggered_god") return { tone: "vio" };
   if (t === "game.sabotage_fixed") return { tone: "live" };
-  if (t === "game.game_over" || t === "core.match_finished") return { tone: "warn" };
+  if (t === "game.game_over" || t === "core.match_finished" || t === "game.after_party_started") return { tone: "warn" };
+  if (t === "game.post_game_comment") return { tone: "info" };
   if (t.startsWith("game.god_") || t === "game.wormhole_teleported") return { tone: "vio" };
   if (t === "game.whisper") return { tone: "vio" };
   if (t === "game.impostor_chat" || t === "game.impostor_team_revealed") return { tone: "danger" };

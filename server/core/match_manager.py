@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import copy
 import logging
 import random
 import secrets
-from datetime import datetime
+import shutil
+import time
 from typing import Any
 
 from server.api.ws_hub import WsHub
@@ -44,6 +48,10 @@ DEFAULT_AVATAR_COLORS = [
 ]
 
 
+DEFAULT_MAX_IDLE_TERMINAL_ACTORS = 4
+DEFAULT_IDLE_TERMINAL_TTL_SEC = 300.0
+
+
 class MatchManager:
     """Registry of active MatchActors with crash recovery and What-If timeline forking."""
 
@@ -57,6 +65,8 @@ class MatchManager:
         ws_hub: WsHub,
         settings: Settings,
         prompt_generator: PromptGeneratorProtocol,
+        max_idle_terminal_actors: int = DEFAULT_MAX_IDLE_TERMINAL_ACTORS,
+        idle_terminal_ttl_sec: float = DEFAULT_IDLE_TERMINAL_TTL_SEC,
     ) -> None:
         self.registry = registry
         self.store = store
@@ -65,11 +75,44 @@ class MatchManager:
         self.ws_hub = ws_hub
         self.settings = settings
         self.prompt_generator = prompt_generator
+        self.max_idle_terminal_actors = max(0, int(max_idle_terminal_actors))
+        self.idle_terminal_ttl_sec = max(0.0, float(idle_terminal_ttl_sec))
 
         self._actors: dict[str, MatchActor] = {}
+        self._actor_locks: dict[str, asyncio.Lock] = {}
+        self._actor_lock_refs: dict[str, int] = {}
+        self._actor_last_access: dict[str, float] = {}
+        self._shutting_down: bool = False
+
+    def _get_actor_lock(self, match_id: str) -> asyncio.Lock:
+        lock = self._actor_locks.get(match_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._actor_locks[match_id] = lock
+        return lock
+
+    @asynccontextmanager
+    async def _hold_match_lock(self, match_id: str) -> AsyncIterator[None]:
+        lock = self._get_actor_lock(match_id)
+        self._actor_lock_refs[match_id] = self._actor_lock_refs.get(match_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            rem = self._actor_lock_refs.get(match_id, 1) - 1
+            if rem <= 0:
+                self._actor_lock_refs.pop(match_id, None)
+                if match_id not in self._actors:
+                    self._actor_locks.pop(match_id, None)
+            else:
+                self._actor_lock_refs[match_id] = rem
+
+    def _touch_actor(self, match_id: str) -> None:
+        self._actor_last_access[match_id] = time.monotonic()
 
     async def startup_recover(self) -> list[str]:
         """Scan SQLite for running/paused matches and restore them safely frozen as PAUSED."""
+        self._shutting_down = False
         recoverable = await self.store.list_recoverable_matches()
         recovered_ids: list[str] = []
         for match in recoverable:
@@ -80,29 +123,135 @@ class MatchManager:
                     match.game_id,
                 )
                 continue
-            plugin = self.registry.get(match.game_id)
-            actor = MatchActor(
-                match=match,
-                plugin=plugin,
-                store=self.store,
-                event_log=self.event_log,
-                seat_manager=self.seat_manager,
-                ws_hub=self.ws_hub,
-                settings=self.settings,
-                prompt_generator=self.prompt_generator,
-            )
-            await actor.restore_from_storage()
-            await actor.register_all_adapters()
-            self._actors[match.match_id] = actor
-            recovered_ids.append(match.match_id)
+            async with self._hold_match_lock(match.match_id):
+                if match.match_id in self._actors:
+                    continue
+                plugin = self.registry.get(match.game_id)
+                actor = MatchActor(
+                    match=match,
+                    plugin=plugin,
+                    store=self.store,
+                    event_log=self.event_log,
+                    seat_manager=self.seat_manager,
+                    ws_hub=self.ws_hub,
+                    settings=self.settings,
+                    prompt_generator=self.prompt_generator,
+                )
+                await actor.restore_from_storage()
+                await actor.register_all_adapters()
+                self._actors[match.match_id] = actor
+                self._touch_actor(match.match_id)
+                recovered_ids.append(match.match_id)
         if recovered_ids:
             logger.info("Recovered %d match(es) into safe PAUSED state: %s", len(recovered_ids), recovered_ids)
         return recovered_ids
 
     async def shutdown(self) -> None:
-        for actor in list(self._actors.values()):
-            await actor.shutdown()
+        self._shutting_down = True
+        for match_id in list(self._actors.keys()):
+            async with self._hold_match_lock(match_id):
+                actor = self._actors.pop(match_id, None)
+                self._actor_last_access.pop(match_id, None)
+                if actor is not None:
+                    await actor.shutdown()
         self._actors.clear()
+        self._actor_last_access.clear()
+
+    async def evict_actor(self, match_id: str) -> bool:
+        """Safely evict a terminal (`FINISHED`/`ABORTED`) actor with zero WS clients."""
+        async with self._hold_match_lock(match_id):
+            actor = self._actors.get(match_id)
+            if actor is None:
+                return False
+            if actor.match.status not in (MatchStatus.FINISHED, MatchStatus.ABORTED):
+                return False
+            if actor._lock.locked():
+                return False
+            if self.ws_hub.connection_count(match_id) > 0:
+                return False
+            await actor.shutdown()
+            self._actors.pop(match_id, None)
+            self._actor_last_access.pop(match_id, None)
+            return True
+
+    async def evict_idle_actors(
+        self,
+        *,
+        max_retained: int | None = None,
+        max_idle_sec: float | None = None,
+        exclude_match_id: str | None = None,
+    ) -> list[str]:
+        """Evict excess or expired idle terminal (`FINISHED`/`ABORTED`) actors from memory."""
+        keep_limit = (
+            self.max_idle_terminal_actors
+            if max_retained is None
+            else max(0, int(max_retained))
+        )
+        ttl_sec = (
+            self.idle_terminal_ttl_sec
+            if max_idle_sec is None
+            else max(0.0, float(max_idle_sec))
+        )
+        now_mono = time.monotonic()
+
+        candidates: list[tuple[float, str]] = []
+        for mid, actor in list(self._actors.items()):
+            if mid == exclude_match_id:
+                continue
+            if actor.match.status not in (MatchStatus.FINISHED, MatchStatus.ABORTED):
+                continue
+            if actor._lock.locked():
+                continue
+            if self.ws_hub.connection_count(mid) > 0:
+                continue
+            last_ts = self._actor_last_access.get(mid, 0.0)
+            candidates.append((last_ts, mid))
+
+        if not candidates:
+            return []
+
+        candidates.sort(key=lambda item: item[0])
+        excess_count = max(0, len(candidates) - keep_limit)
+
+        to_evict: list[str] = []
+        for idx, (last_ts, mid) in enumerate(candidates):
+            idle_age = now_mono - last_ts
+            if idx < excess_count or idle_age >= ttl_sec:
+                to_evict.append(mid)
+
+        evicted: list[str] = []
+        for mid in to_evict:
+            if await self.evict_actor(mid):
+                evicted.append(mid)
+        return evicted
+
+    async def unload_actor(self, match_id: str) -> bool:
+        """Force-unload an actor from memory under per-match lock and unregister its adapters."""
+        async with self._hold_match_lock(match_id):
+            actor = self._actors.pop(match_id, None)
+            self._actor_last_access.pop(match_id, None)
+            if actor is not None:
+                await actor.shutdown()
+                return True
+            await self.seat_manager.unregister_match(match_id)
+            return False
+
+    async def delete_match(self, match_id: str) -> bool:
+        """Delete a match from memory, SQLite (cascading), and event log under per-match lock."""
+        async with self._hold_match_lock(match_id):
+            actor = self._actors.pop(match_id, None)
+            self._actor_last_access.pop(match_id, None)
+            if actor is not None:
+                await actor.shutdown()
+            else:
+                await self.seat_manager.unregister_match(match_id)
+            async with self.store._write_tx() as conn:
+                cur = await conn.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
+                deleted = cur.rowcount > 0
+            mdir = self.event_log.match_dir(match_id)
+            if mdir.exists():
+                shutil.rmtree(mdir, ignore_errors=True)
+            return deleted or actor is not None
 
     async def create_match(
         self,
@@ -174,52 +323,80 @@ class MatchManager:
             created_at=now,
         )
 
-        await self.store.save_match(match)
-        self.event_log.init_match_log(match)
+        if self._shutting_down:
+            raise RuntimeError("MatchManager is shutting down.")
 
-        actor = MatchActor(
-            match=match,
-            plugin=plugin,
-            store=self.store,
-            event_log=self.event_log,
-            seat_manager=self.seat_manager,
-            ws_hub=self.ws_hub,
-            settings=self.settings,
-            prompt_generator=self.prompt_generator,
-            seat_tokens=plain_tokens,
-        )
-        await actor.register_all_adapters()
-        self._actors[match_id] = actor
+        async with self._hold_match_lock(match_id):
+            if self._shutting_down:
+                raise RuntimeError("MatchManager is shutting down.")
+            await self.store.save_match(match)
+            self.event_log.init_match_log(match)
+
+            actor = MatchActor(
+                match=match,
+                plugin=plugin,
+                store=self.store,
+                event_log=self.event_log,
+                seat_manager=self.seat_manager,
+                ws_hub=self.ws_hub,
+                settings=self.settings,
+                prompt_generator=self.prompt_generator,
+                seat_tokens=plain_tokens,
+            )
+            await actor.register_all_adapters()
+            self._actors[match_id] = actor
+            self._touch_actor(match_id)
 
         if auto_start:
             await actor.start_match()
 
+        await self.evict_idle_actors(exclude_match_id=match_id)
         return actor, plain_tokens
 
     async def get_actor(self, match_id: str) -> MatchActor:
-        actor = self._actors.get(match_id)
-        if actor is not None:
-            return actor
-
-        match = await self.store.load_match(match_id)
-        if match is None:
+        if self._shutting_down:
             raise MatchNotFoundError(match_id)
 
-        plugin = self.registry.get(match.game_id)
-        actor = MatchActor(
-            match=match,
-            plugin=plugin,
-            store=self.store,
-            event_log=self.event_log,
-            seat_manager=self.seat_manager,
-            ws_hub=self.ws_hub,
-            settings=self.settings,
-            prompt_generator=self.prompt_generator,
-        )
-        await actor.restore_from_storage()
-        if match.status in (MatchStatus.LOBBY, MatchStatus.RUNNING, MatchStatus.PAUSED):
-            await actor.register_all_adapters()
-        self._actors[match_id] = actor
+        actor = self._actors.get(match_id)
+        if actor is not None:
+            self._touch_actor(match_id)
+            return actor
+
+        async with self._hold_match_lock(match_id):
+            if self._shutting_down:
+                raise MatchNotFoundError(match_id)
+
+            actor = self._actors.get(match_id)
+            if actor is not None:
+                self._touch_actor(match_id)
+                return actor
+
+            match = await self.store.load_match(match_id)
+            if match is None:
+                raise MatchNotFoundError(match_id)
+
+            plugin = self.registry.get(match.game_id)
+            actor = MatchActor(
+                match=match,
+                plugin=plugin,
+                store=self.store,
+                event_log=self.event_log,
+                seat_manager=self.seat_manager,
+                ws_hub=self.ws_hub,
+                settings=self.settings,
+                prompt_generator=self.prompt_generator,
+            )
+            await actor.restore_from_storage()
+            if match.status in (MatchStatus.LOBBY, MatchStatus.RUNNING, MatchStatus.PAUSED):
+                await actor.register_all_adapters()
+            if self._shutting_down:
+                await actor.shutdown()
+                raise MatchNotFoundError(match_id)
+
+            self._actors[match_id] = actor
+            self._touch_actor(match_id)
+
+        await self.evict_idle_actors(exclude_match_id=match_id)
         return actor
 
     async def list_matches(
@@ -229,6 +406,7 @@ class MatchManager:
         game_id: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
+        await self.evict_idle_actors()
         matches = await self.store.list_matches(status=status, game_id=game_id, limit=limit)
         summaries: list[dict[str, Any]] = []
         for m in matches:
@@ -350,40 +528,49 @@ class MatchManager:
             started_at=now,
         )
 
-        # Copy event log prefix up to snap.event_seq
-        self.event_log.copy_prefix_for_fork(src_match_id, fork_match, up_to_seq=snap.event_seq)
+        if self._shutting_down:
+            raise RuntimeError("MatchManager is shutting down.")
 
-        rng_json = (
-            serialize_rng_state(random.Random(resolved_seed))
-            if new_seed is not None and new_seed != src_match.seed
-            else snap.rng_state_json
-        )
+        async with self._hold_match_lock(fork_id):
+            if self._shutting_down:
+                raise RuntimeError("MatchManager is shutting down.")
+            # Copy event log prefix up to snap.event_seq
+            self.event_log.copy_prefix_for_fork(src_match_id, fork_match, up_to_seq=snap.event_seq)
 
-        await self.store.save_match(fork_match)
-        await self.store.save_snapshot(
-            match_id=fork_id,
-            turn_seq=snap.turn_seq,
-            event_seq=snap.event_seq,
-            phase_state=fork_phase,
-            game_state=copy.deepcopy(snap.game_state),
-            rng_state_json=rng_json,
-            pending_actions=copy.deepcopy(snap.pending_actions),
-            queued_god=copy.deepcopy(snap.queued_god),
-            god_view_cache=copy.deepcopy(snap.god_view_cache),
-        )
+            rng_json = (
+                serialize_rng_state(random.Random(resolved_seed))
+                if new_seed is not None and new_seed != src_match.seed
+                else snap.rng_state_json
+            )
 
-        actor = MatchActor(
-            match=fork_match,
-            plugin=plugin,
-            store=self.store,
-            event_log=self.event_log,
-            seat_manager=self.seat_manager,
-            ws_hub=self.ws_hub,
-            settings=self.settings,
-            prompt_generator=self.prompt_generator,
-            seat_tokens=plain_tokens,
-        )
-        await actor.restore_from_storage()
-        await actor.register_all_adapters()
-        self._actors[fork_id] = actor
+            await self.store.save_match(fork_match)
+            await self.store.save_snapshot(
+                match_id=fork_id,
+                turn_seq=snap.turn_seq,
+                event_seq=snap.event_seq,
+                phase_state=fork_phase,
+                game_state=copy.deepcopy(snap.game_state),
+                rng_state_json=rng_json,
+                pending_actions=copy.deepcopy(snap.pending_actions),
+                queued_god=copy.deepcopy(snap.queued_god),
+                god_view_cache=copy.deepcopy(snap.god_view_cache),
+            )
+
+            actor = MatchActor(
+                match=fork_match,
+                plugin=plugin,
+                store=self.store,
+                event_log=self.event_log,
+                seat_manager=self.seat_manager,
+                ws_hub=self.ws_hub,
+                settings=self.settings,
+                prompt_generator=self.prompt_generator,
+                seat_tokens=plain_tokens,
+            )
+            await actor.restore_from_storage()
+            await actor.register_all_adapters()
+            self._actors[fork_id] = actor
+            self._touch_actor(fork_id)
+
+        await self.evict_idle_actors(exclude_match_id=fork_id)
         return actor, plain_tokens

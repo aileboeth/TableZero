@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { armAudio, playSfx, setAudioPrefs, speakLine, stopSpeech, useAudioPrefs } from "../ui/audio";
 import { api, errorText, godToken } from "../api/client";
 import { useManifest } from "../api/hooks";
 import { useMatchFeed } from "../api/matchFeed";
@@ -7,12 +8,14 @@ import type { AdapterType, DomainEvent, MentalModel, SeatInfo, Thought, ViewProj
 import { ADAPTERS, STATUS } from "../constants";
 import { Danmaku, CostStrip, ObservePane } from "../panels/Feeds";
 import { GodConsole, GodQuickBar } from "../panels/GodConsole";
+import { useVaultKeys } from "../panels/KeysDialog";
 import { PromptsDialog } from "../panels/PromptsDialog";
 import { SeatMenu, SeatRail } from "../panels/SeatRail";
 import { Timeline } from "../panels/Timeline";
 import { go, rememberSeatTokens, seatTokenFor } from "../router";
 import { GenericStage } from "../stage/GenericStage";
 import { getStage } from "../stage/registry";
+import { ApiModelFields, rememberApiEndpoint, type ApiModelFieldsValue } from "../ui/ApiModelFields";
 import { BottomSheet, SHEET_PEEK } from "../ui/BottomSheet";
 import { Avatar, CopyBlock, Modal, fmtDuration, useMediaQuery, useNow, useToast } from "../ui/kit";
 import { Btn, Chip, Odometer, Toggle, spring } from "../ui/motion";
@@ -47,6 +50,39 @@ export function MatchRoom({ matchId }: { matchId: string }) {
   useEffect(() => {
     if (liveNow) setSawLive(true);
   }, [liveNow]);
+  // the win card is a toast-like celebration: fold it away so the board's own ending shows
+  const finishedLive = sawLive && !liveNow && !!feed.match?.outcome;
+  useEffect(() => {
+    if (!finishedLive) return;
+    const t = setTimeout(() => setOutcomeOpen(false), 7000);
+    return () => clearTimeout(t);
+  }, [finishedLive]);
+
+  // ── sound & voice: only for events that arrive while we watch live ──
+  const audio = useAudioPrefs();
+  useEffect(() => {
+    armAudio();
+    return () => stopSpeech();
+  }, []);
+  const cueSeq = useRef<number | null>(null);
+  useEffect(() => {
+    const last = feed.events.length ? feed.events[feed.events.length - 1].event_seq : 0;
+    // the first snapshot (catch-up history) never plays anything
+    if (cueSeq.current == null) {
+      if (feed.conn === "live") cueSeq.current = last;
+      return;
+    }
+    const from = cueSeq.current;
+    cueSeq.current = Math.max(from, last);
+    if (replaySeq != null || !plugin?.eventCue || last <= from) return;
+    for (const e of feed.events) {
+      if (e.event_seq <= from) continue;
+      const cue = plugin.eventCue(e);
+      if (cue?.sfx) playSfx(cue.sfx);
+      if (cue?.line) speakLine(cue.line);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [feed.events, feed.conn]);
 
   // ── derived view (live god / seat fog / replay) ──
   const [altView, setAltView] = useState<ViewProjection | null>(null);
@@ -86,6 +122,8 @@ export function MatchRoom({ matchId }: { matchId: string }) {
   }, [replaySeq, events, feed.mentalModels]);
 
   if (authErr) return <Center>拿不到上帝令牌：{authErr}（上帝视角只允许本机 127.0.0.1 访问）</Center>;
+  if (feed.conn === "auth_failed") return <Center>上帝令牌已失效或无权访问，请刷新页面重新获取本机令牌。</Center>;
+  if (feed.conn === "not_found") return <Center>找不到对局 <span className="mono">{matchId}</span>，可能尚未创建或已被移除。</Center>;
   if (!match) return <Center>{feed.conn === "reconnecting" ? "连接中断，正在重连…" : "正在接入对局…"}</Center>;
 
   const seats = match.seats;
@@ -166,6 +204,12 @@ export function MatchRoom({ matchId }: { matchId: string }) {
         <label className="row" style={{ gap: 6, fontSize: 12.5 }} title="内心 OS 弹幕飘过棋盘">
           <Toggle checked={danmaku} onChange={setDanmaku} /> 弹幕
         </label>
+        <label className="row" style={{ gap: 6, fontSize: 12.5 }} title="程序合成的音效（脚步、警报、投票…），第一次点击页面后生效">
+          <Toggle checked={audio.sfx} onChange={(v) => setAudioPrefs({ sfx: v })} /> 音效
+        </label>
+        <label className="row" style={{ gap: 6, fontSize: 12.5 }} title="用浏览器中文语音按顺序朗读会议发言与赛后感言">
+          <Toggle checked={audio.voice} onChange={(v) => setAudioPrefs({ voice: v })} /> 配音
+        </label>
         <Btn size="sm" onClick={() => setPrompts(true)}>
           进场指令
         </Btn>
@@ -235,6 +279,8 @@ export function MatchRoom({ matchId }: { matchId: string }) {
                 focusSeat={focus}
                 onFocusSeat={setFocus}
                 reveal={godView && reveal}
+                live={godView && replaySeq == null && !over}
+                progress={godView && replaySeq == null ? feed.progress : {}}
               />
             </div>
           </div>
@@ -245,7 +291,7 @@ export function MatchRoom({ matchId }: { matchId: string }) {
 
         <aside style={{ padding: "14px 16px 14px 10px", minHeight: 0, display: "flex", flexDirection: "column", gap: 10 }}>
           <CostStrip totals={feed.costTotals} />
-          <ObservePane wide={wide} events={events} thoughts={thoughts} seats={seats} manifest={manifest} plugin={plugin} view={feed.view} focus={focus} mentalModels={mentalModels} onFocus={setFocus} />
+          <ObservePane wide={wide} events={events} thoughts={thoughts} seats={seats} manifest={manifest} plugin={plugin} view={feed.view} focus={focus} mentalModels={mentalModels} onFocus={setFocus} progress={replaySeq == null ? feed.progress : {}} />
         </aside>
       </div>
 
@@ -284,11 +330,24 @@ function Center({ children }: { children: React.ReactNode }) {
 }
 
 function ConnDot({ conn }: { conn: string }) {
-  const c = conn === "live" ? "var(--live)" : conn === "reconnecting" ? "var(--warn)" : "var(--tx-3)";
+  const failed = conn === "auth_failed" || conn === "not_found";
+  const c = conn === "live" ? "var(--live)" : failed ? "var(--danger)" : conn === "reconnecting" ? "var(--warn)" : "var(--tx-3)";
+  const label =
+    conn === "live"
+      ? "实时"
+      : conn === "auth_failed"
+        ? "鉴权失败"
+        : conn === "not_found"
+          ? "未找到"
+          : conn === "reconnecting"
+            ? "重连中"
+            : conn === "closed"
+              ? "已断开"
+              : "连接中";
   return (
     <span className="pill" style={{ color: c }} title={`WebSocket：${conn}`}>
-      <i className={`dot ${conn !== "live" ? "pulse" : ""}`} />
-      {conn === "live" ? "实时" : conn === "reconnecting" ? "重连中" : "连接中"}
+      <i className={`dot ${conn === "connecting" || conn === "reconnecting" ? "pulse" : ""}`} />
+      {label}
     </span>
   );
 }
@@ -325,6 +384,15 @@ export function PhaseClock({ feed }: { feed: ReturnType<typeof useMatchFeed>["st
 function HandoffDialog({ seat, matchId, onClose }: { seat: SeatInfo | null; matchId: string; onClose: () => void }) {
   const [type, setType] = useState<AdapterType>("cli");
   const [label, setLabel] = useState("");
+  const [apiCfg, setApiCfg] = useState<ApiModelFieldsValue>({
+    provider: "openai_compatible",
+    model: "",
+    base_url: "",
+    key_ref: "",
+    inline_key: "",
+    reasoning_effort: "default",
+  });
+  const { keys } = useVaultKeys(!!seat);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ text: string; link?: string } | null>(null);
   const toast = useToast();
@@ -344,16 +412,44 @@ function HandoffDialog({ seat, matchId, onClose }: { seat: SeatInfo | null; matc
           </Chip>
         ))}
       </div>
-      <input className="input" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="模型标注（可空）" />
+      {type === "api_hosted" ? (
+        <ApiModelFields
+          uid="handoff"
+          value={apiCfg}
+          vaultKeys={keys.map((k) => k.key_ref)}
+          onChange={(p) => setApiCfg((c) => ({ ...c, ...p }))}
+          onModelChange={(model) => {
+            setApiCfg((c) => ({ ...c, model }));
+            setLabel(model);
+          }}
+        />
+      ) : (
+        <input className="input" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="模型标注（可空）" />
+      )}
       <Btn
         variant="primary"
         style={{ marginTop: 14 }}
-        disabled={busy || !seat}
+        disabled={busy || !seat || (type === "api_hosted" && !apiCfg.model.trim())}
         onClick={async () => {
           if (!seat) return;
           setBusy(true);
           try {
-            const r = await api.god<any>("POST", `/api/v1/matches/${matchId}/god/seats/${seat.seat_id}/handoff`, { adapter_type: type, model_label: label || null, adapter_config: {} });
+            const adapter_config: Record<string, unknown> = {};
+            if (type === "api_hosted") {
+              adapter_config.provider = apiCfg.provider;
+              if (apiCfg.model.trim()) adapter_config.model = apiCfg.model.trim();
+              if (apiCfg.base_url.trim()) adapter_config.base_url = apiCfg.base_url.trim();
+              if (apiCfg.key_ref) adapter_config.api_key_ref = apiCfg.key_ref;
+              if (apiCfg.inline_key.trim()) adapter_config.inline_api_key = apiCfg.inline_key.trim();
+              if (apiCfg.reasoning_effort && apiCfg.reasoning_effort !== "default") adapter_config.reasoning_effort = apiCfg.reasoning_effort;
+              rememberApiEndpoint({ provider: apiCfg.provider, base_url: apiCfg.base_url, key_ref: apiCfg.key_ref });
+            }
+            const effLabel = type === "api_hosted" ? label || apiCfg.model.trim() || null : label || null;
+            const r = await api.god<any>("POST", `/api/v1/matches/${matchId}/god/seats/${seat.seat_id}/handoff`, {
+              adapter_type: type,
+              model_label: effLabel,
+              adapter_config,
+            });
             const p = r.prompts ?? {};
             if (p.seat_token) rememberSeatTokens(matchId, { [seat.seat_id]: p.seat_token });
             toast("已切换");

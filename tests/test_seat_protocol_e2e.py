@@ -384,6 +384,7 @@ async def test_api_hosted_slow_sse_heartbeat_and_3_level_json_repair():
         progress_events: list[ThinkingProgressEvent] = []
         usage_events: list[SeatUsageDelta] = []
         accepted_submissions: list[ActionSubmission] = []
+        accepted_metas: list[dict[str, Any]] = []
         done_event = asyncio.Event()
 
         async def _submit_action(seat_id: str, sub: ActionSubmission, meta: dict[str, Any]) -> dict[str, Any]:
@@ -393,6 +394,7 @@ async def test_api_hosted_slow_sse_heartbeat_and_3_level_json_repair():
                     hint="Choose one of: medbay, storage, security, navigation.",
                 )
             accepted_submissions.append(sub)
+            accepted_metas.append(meta)
             done_event.set()
             return {"accepted": True, "turn_seq": 1}
 
@@ -430,6 +432,7 @@ async def test_api_hosted_slow_sse_heartbeat_and_3_level_json_repair():
                 "base_url": f"http://127.0.0.1:{mock_port}/v1",
                 "api_key_ref": "vault:mock_grok",
                 "proxy_mode": "direct",
+                "reasoning_effort": "low",
                 "ttft_timeout_sec": 10,
                 "stream_idle_timeout_sec": 10,
                 "total_turn_timeout_sec": 30,
@@ -487,11 +490,14 @@ async def test_api_hosted_slow_sse_heartbeat_and_3_level_json_repair():
         # Verify Append-Only prefix preservation between attempt 1 and repair attempt 2
         assert recorded_payloads[0]["messages"][0] == recorded_payloads[1]["messages"][0]
         assert len(recorded_payloads[1]["messages"]) > len(recorded_payloads[0]["messages"])
+        assert recorded_payloads[0]["reasoning_effort"] == "low"
+        assert accepted_metas[0].get("reasoning_text")
 
         # Verify SSE streaming heartbeat telemetry & cached token stats were emitted
         stages = {p.stage for p in progress_events}
         assert "reasoning" in stages or "generating" in stages
         assert any(p.stream_chars > 0 for p in progress_events)
+        assert any(p.preview_text or p.reasoning_preview for p in progress_events)
         assert any(u.cached_tokens == 300 and u.reasoning_tokens == 40 for u in usage_events)
     finally:
         httpd.shutdown()
@@ -612,3 +618,76 @@ def test_full_4p_automated_match_exports_and_what_if_fork(tmp_path: Path):
             assert fork_final is not None, "Forked match failed to run to completion after resume"
         finally:
             client.close()
+
+
+def test_god_discover_models_and_key_vault_listing(tmp_path: Path):
+    """Verify POST /api/v1/god/models filters non-chat models, resolves KeyVault, and GET /god/keys returns name."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class _MockModelsHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            auth = self.headers.get("Authorization", "")
+            if auth != "Bearer sk-mock-discover-secret-123456":
+                self.send_response(401)
+                self.end_headers()
+                return
+            payload = {
+                "object": "list",
+                "data": [
+                    {"id": "text-embedding-3-large", "owned_by": "openai", "created": 100},
+                    {"id": "gpt-6-luna", "owned_by": "openai", "created": 300},
+                    {"id": "grok-4.6", "owned_by": "xai", "created": 400},
+                    {"id": "whisper-1", "owned_by": "openai", "created": 200},
+                ],
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    mock_port = _get_free_port()
+    httpd = HTTPServer(("127.0.0.1", mock_port), _MockModelsHandler)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        god_token = "gt_discover_models_test_0123456789abcdef"
+        settings = load_settings(data_dir=tmp_path / "data", god_token=god_token)
+        reg = PluginRegistry()
+        reg.discover()
+        app = create_app(settings=settings, registry=reg)
+        god_headers = {"X-God-Token": god_token}
+
+        from fastapi.testclient import TestClient
+
+        with TestClient(app) as client:
+            sk = client.post(
+                "/api/v1/god/keys",
+                headers=god_headers,
+                json={"key_name": "relay", "api_key": "sk-mock-discover-secret-123456", "persist_env_local": False},
+            )
+            assert sk.status_code == 200
+            kl = client.get("/api/v1/god/keys", headers=god_headers).json()["keys"]
+            assert any(k["name"] == "relay" and k["key_ref"] == "vault:relay" for k in kl)
+
+            disc = client.post(
+                "/api/v1/god/models",
+                headers=god_headers,
+                json={
+                    "provider": "openai_compatible",
+                    "base_url": f"http://127.0.0.1:{mock_port}/v1",
+                    "api_key_ref": "vault:relay",
+                },
+            )
+            assert disc.status_code == 200, disc.text
+            models = disc.json()["models"]
+            ids = [m["id"] for m in models]
+            assert ids == ["grok-4.6", "gpt-6-luna"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

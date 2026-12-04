@@ -5,6 +5,8 @@ import type { StagePlugin } from "../stage/registry";
 import { Avatar } from "../ui/kit";
 import { Chip, Odometer, Segmented, spring } from "../ui/motion";
 import { Legend, ScrubChart, type ChartSeries } from "../ui/ScrubChart";
+import type { SeatProgress } from "../api/matchFeed";
+import { LiveDraft, hasDraft } from "../ui/LiveDraft";
 
 /* ─────────────── inner-thought stream (god only) ─────────────── */
 export function ThoughtStream({
@@ -14,6 +16,8 @@ export function ThoughtStream({
   plugin,
   view,
   focus,
+  onFocus,
+  progress = {},
 }: {
   thoughts: Thought[];
   seats: SeatInfo[];
@@ -21,6 +25,8 @@ export function ThoughtStream({
   plugin?: StagePlugin;
   view: ViewProjection | null;
   focus: string | null;
+  onFocus?: (id: string | null) => void;
+  progress?: Record<string, SeatProgress>;
 }) {
   const [faction, setFaction] = useState<string | null>(null);
   const [seatF, setSeatF] = useState<string | null>(null);
@@ -40,17 +46,44 @@ export function ThoughtStream({
   return (
     <div className="col" style={{ gap: 10, height: "100%", minHeight: 0 }}>
       <div className="row wrap" style={{ gap: 6 }}>
-        <Chip active={!faction && !seatF} layoutGroup="th-f" onClick={() => (setFaction(null), setSeatF(null))}>
+        <Chip
+          active={!faction && !activeSeat}
+          layoutGroup="th-f"
+          onClick={() => {
+            setFaction(null);
+            setSeatF(null);
+            onFocus?.(null);
+          }}
+        >
           全部
         </Chip>
         {canFaction &&
           manifest?.factions.map((f) => (
-            <Chip key={f.id} active={faction === f.id} layoutGroup="th-f" onClick={() => (setFaction(faction === f.id ? null : f.id), setSeatF(null))}>
+            <Chip
+              key={f.id}
+              active={faction === f.id}
+              layoutGroup="th-f"
+              onClick={() => {
+                setFaction(faction === f.id ? null : f.id);
+                setSeatF(null);
+                onFocus?.(null);
+              }}
+            >
               {f.label}
             </Chip>
           ))}
-        <select className="select" style={{ width: 120, height: 30, padding: "0 28px 0 10px", borderRadius: 999, fontSize: 12.5 }} value={seatF ?? ""} onChange={(e) => (setSeatF(e.target.value || null), setFaction(null))}>
-          <option value="">按座位…</option>
+        <select
+          className="select"
+          style={{ width: 120, height: 30, padding: "0 28px 0 10px", borderRadius: 999, fontSize: 12.5 }}
+          value={activeSeat ?? ""}
+          onChange={(e) => {
+            const v = e.target.value || null;
+            setSeatF(v);
+            setFaction(null);
+            onFocus?.(v);
+          }}
+        >
+          <option value="">全部座位</option>
           {seats.map((s) => (
             <option key={s.seat_id} value={s.seat_id}>
               {s.display_name}
@@ -60,6 +93,11 @@ export function ThoughtStream({
       </div>
       <div className="scroll col grow" style={{ gap: 8, paddingRight: 2 }}>
         <AnimatePresence initial={false}>
+          {seats
+            .filter((s) => hasDraft(progress[s.seat_id]) && (!activeSeat || activeSeat === s.seat_id) && (!faction || factionOf(s.seat_id) === faction))
+            .map((s) => (
+              <LiveDraft key={`draft-${s.seat_id}`} seat={s} progress={progress[s.seat_id]} />
+            ))}
           {list.map((t) => {
             const s = seatMap.get(t.seat_id);
             const top = topSuspect(t.mental_model);
@@ -83,6 +121,7 @@ export function ThoughtStream({
                   </span>
                 </div>
                 <div style={{ fontSize: 13, lineHeight: 1.6, color: "var(--tx-0)" }}>{t.inner_thought}</div>
+                <ReasoningTrace text={t.reasoning_text} />
                 {top && ts && (
                   <div className="row" style={{ gap: 6, marginTop: 6, fontSize: 11.5 }}>
                     <span className="muted">最怀疑</span>
@@ -109,6 +148,64 @@ function topSuspect(m?: MentalModel | null): [string, number] | null {
   let best: [string, number] | null = null;
   for (const [k, v] of Object.entries(sm)) if (!best || v > best[1]) best = [k, v];
   return best;
+}
+
+function ReasoningTrace({ text }: { text?: string | null }) {
+  const [open, setOpen] = useState(false);
+  const clean = (text ?? "").trim();
+  if (!clean) return null;
+  return (
+    <div style={{ marginTop: 6 }}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        style={{
+          border: "1px solid var(--line)",
+          background: "var(--surface)",
+          color: "var(--tx-2)",
+          borderRadius: 999,
+          fontSize: 11,
+          padding: "2px 9px",
+          cursor: "pointer",
+        }}
+      >
+        {open ? "▾ 收起思考过程" : `▸ 思考过程 (${clean.length}字)`}
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={spring.fluid}
+            style={{ overflow: "hidden" }}
+          >
+            <div
+              onWheel={(e) => e.stopPropagation()}
+              className="scroll"
+              style={{
+                marginTop: 6,
+                maxHeight: 220,
+                overflowY: "auto",
+                padding: "8px 10px",
+                borderRadius: 10,
+                background: "var(--surface)",
+                border: "1px dashed var(--line-2)",
+                fontSize: 12,
+                lineHeight: 1.6,
+                color: "var(--tx-2)",
+                fontStyle: "italic",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+              }}
+            >
+              {clean}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
 }
 
 /* ─────────────── event feed ─────────────── */
@@ -395,7 +492,23 @@ function Metric({ label, value, suffix, prefix, decimals = 0, last }: { label: s
 /* ─────────────── merged "表/里" stream: actions + inner thoughts, grouped by round ─────────────── */
 type MergedItem = { kind: "event"; seq: number; round: number; e: DomainEvent } | { kind: "thought"; seq: number; round: number; t: Thought };
 
-export function MergedFeed({ events, thoughts, seats, plugin, focus }: { events: DomainEvent[]; thoughts: Thought[]; seats: SeatInfo[]; plugin?: StagePlugin; focus: string | null }) {
+export function MergedFeed({
+  events,
+  thoughts,
+  seats,
+  plugin,
+  focus,
+  onFocus,
+  progress = {},
+}: {
+  events: DomainEvent[];
+  thoughts: Thought[];
+  seats: SeatInfo[];
+  plugin?: StagePlugin;
+  focus: string | null;
+  onFocus?: (id: string | null) => void;
+  progress?: Record<string, SeatProgress>;
+}) {
   const [seatF, setSeatF] = useState<string | null>(null);
   const seatMap = useMemo(() => new Map(seats.map((s) => [s.seat_id, s])), [seats]);
   const active = seatF ?? focus;
@@ -427,7 +540,16 @@ export function MergedFeed({ events, thoughts, seats, plugin, focus }: { events:
           行动和心里话按时间穿插，陶土色引用块是内心 OS
         </span>
         <span className="grow" />
-        <select className="select" style={{ width: 112, height: 28, padding: "0 26px 0 10px", fontSize: 12 }} value={seatF ?? ""} onChange={(e) => setSeatF(e.target.value || null)}>
+        <select
+          className="select"
+          style={{ width: 118, height: 28, padding: "0 26px 0 10px", fontSize: 12 }}
+          value={active ?? ""}
+          onChange={(e) => {
+            const v = e.target.value || null;
+            setSeatF(v);
+            onFocus?.(v);
+          }}
+        >
           <option value="">全部座位</option>
           {seats.map((s) => (
             <option key={s.seat_id} value={s.seat_id}>
@@ -437,6 +559,15 @@ export function MergedFeed({ events, thoughts, seats, plugin, focus }: { events:
         </select>
       </div>
       <div className="scroll grow" style={{ minHeight: 0 }}>
+        <div className="col" style={{ gap: 6 }}>
+          <AnimatePresence initial={false}>
+            {seats
+              .filter((s) => hasDraft(progress[s.seat_id]) && (!active || active === s.seat_id))
+              .map((s) => (
+                <LiveDraft key={`draft-${s.seat_id}`} seat={s} progress={progress[s.seat_id]} compact />
+              ))}
+          </AnimatePresence>
+        </div>
         {groups.map((g) => (
           <div key={`r${g.round}-${g.items[0].seq}`}>
             <div className="serif" style={{ position: "sticky", top: 0, zIndex: 1, background: "var(--surface)", padding: "6px 2px", fontSize: 13.5, color: "var(--tx-1)", borderBottom: "1px solid var(--line)" }}>
@@ -455,6 +586,7 @@ export function MergedFeed({ events, thoughts, seats, plugin, focus }: { events:
                         </span>
                       </span>
                       {it.t.inner_thought}
+                      <ReasoningTrace text={it.t.reasoning_text} />
                     </div>
                   </motion.div>
                 ) : (
@@ -506,7 +638,8 @@ export function ObservePane(props: {
   view: ViewProjection | null;
   focus: string | null;
   mentalModels: Record<string, MentalModel>;
-  onFocus: (id: string) => void;
+  onFocus: (id: string | null) => void;
+  progress?: Record<string, SeatProgress>;
 }) {
   const { wide } = props;
   const [mode, setMode] = useState<PaneMode>(wide ? "split" : "merged");
@@ -526,11 +659,23 @@ export function ObservePane(props: {
         { value: "thoughts", label: `内心 ${props.thoughts.length || ""}` },
         { value: "mind", label: "心智" },
       ];
+  const focusedSeat = props.focus ? props.seats.find((s) => s.seat_id === props.focus) : null;
 
   return (
     <div className="panel" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", padding: 12, borderRadius: 16 }}>
-      <div style={{ marginBottom: 10 }}>
+      <div className="row wrap" style={{ marginBottom: 10, gap: 8 }}>
         <Segmented id="obs-mode" value={mode} onChange={setMode} options={options} />
+        {focusedSeat && (
+          <button
+            type="button"
+            onClick={() => props.onFocus(null)}
+            className="pill warn"
+            style={{ cursor: "pointer", border: 0, gap: 5, padding: "0 10px", height: 26 }}
+            title="点击取消单人聚焦，恢复显示全员"
+          >
+            只看 {focusedSeat.display_name} ✕
+          </button>
+        )}
       </div>
       <div style={{ flex: 1, minHeight: 0 }} className={mode === "mind" ? "scroll" : ""}>
         {mode === "split" && (
@@ -548,15 +693,15 @@ export function ObservePane(props: {
                 内心 OS <span className="muted num" style={{ fontSize: 12, fontFamily: "var(--font)" }}>{props.thoughts.length || ""}</span>
               </div>
               <div className="grow" style={{ minHeight: 0 }}>
-                <ThoughtStream thoughts={props.thoughts} seats={props.seats} manifest={props.manifest} plugin={props.plugin} view={props.view} focus={props.focus} />
+                <ThoughtStream thoughts={props.thoughts} seats={props.seats} manifest={props.manifest} plugin={props.plugin} view={props.view} focus={props.focus} onFocus={props.onFocus} progress={props.progress} />
               </div>
             </div>
           </div>
         )}
-        {mode === "merged" && <MergedFeed events={props.events} thoughts={props.thoughts} seats={props.seats} plugin={props.plugin} focus={props.focus} />}
+        {mode === "merged" && <MergedFeed events={props.events} thoughts={props.thoughts} seats={props.seats} plugin={props.plugin} focus={props.focus} onFocus={props.onFocus} progress={props.progress} />}
         {mode === "events" && <EventFeed events={props.events} seats={props.seats} plugin={props.plugin} />}
-        {mode === "thoughts" && <ThoughtStream thoughts={props.thoughts} seats={props.seats} manifest={props.manifest} plugin={props.plugin} view={props.view} focus={props.focus} />}
-        {mode === "mind" && <MindPanel thoughts={props.thoughts} mentalModels={props.mentalModels} seats={props.seats} focus={props.focus} onFocus={props.onFocus} />}
+        {mode === "thoughts" && <ThoughtStream thoughts={props.thoughts} seats={props.seats} manifest={props.manifest} plugin={props.plugin} view={props.view} focus={props.focus} onFocus={props.onFocus} progress={props.progress} />}
+        {mode === "mind" && <MindPanel thoughts={props.thoughts} mentalModels={props.mentalModels} seats={props.seats} focus={props.focus} onFocus={(id) => props.onFocus(id)} />}
       </div>
     </div>
   );

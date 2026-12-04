@@ -236,6 +236,7 @@ export interface Thought {
   turn_seq: number;
   seat_id: string;
   inner_thought: string;
+  reasoning_text?: string | null;
   mental_model?: MentalModel | null;
   timestamp: string;
 }

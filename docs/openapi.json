@@ -749,6 +749,49 @@
         }
       }
     },
+    "/api/v1/god/models": {
+      "post": {
+        "tags": [
+          "god"
+        ],
+        "summary": "Discover Api Models",
+        "operationId": "discover_api_models_api_v1_god_models_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscoverModelsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Discover Api Models Api V1 God Models Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/god/keys/{key_name}": {
       "delete": {
         "tags": [
@@ -2436,6 +2479,70 @@
           "display_name"
         ],
         "title": "CreateSeatBody"
+      },
+      "DiscoverModelsBody": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "openai_compatible",
+              "anthropic",
+              "gemini"
+            ],
+            "title": "Provider",
+            "default": "openai_compatible"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          },
+          "api_key_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key Ref"
+          },
+          "inline_api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inline Api Key"
+          },
+          "proxy_mode": {
+            "type": "string",
+            "enum": [
+              "system",
+              "custom",
+              "direct"
+            ],
+            "title": "Proxy Mode",
+            "default": "system"
+          },
+          "include_all": {
+            "type": "boolean",
+            "title": "Include All",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "DiscoverModelsBody"
       },
       "ForkMatchBody": {
         "properties": {

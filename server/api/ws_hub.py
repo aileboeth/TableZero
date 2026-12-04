@@ -150,6 +150,7 @@ class WsHub:
         turn_seq: int,
         seat_id: str,
         inner_thought: str,
+        reasoning_text: str | None = None,
         mental_model: dict[str, Any] | None = None,
     ) -> None:
         """Broadcast thought.emitted strictly to God subscribers."""
@@ -167,6 +168,7 @@ class WsHub:
                 "seat_id": seat_id,
                 "inner_thought": inner_thought,
                 "thought": inner_thought,
+                "reasoning_text": reasoning_text,
                 "mental_model": mental_model,
                 "timestamp": utc_now().isoformat(),
             },

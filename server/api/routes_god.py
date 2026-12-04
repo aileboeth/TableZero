@@ -73,8 +73,17 @@ class ForkMatchBody(BaseModel):
 class StoreKeyBody(BaseModel):
     key_ref: str | None = None
     key_name: str | None = None
-    api_key: str
+    api_key: str = Field(repr=False)
     persist_env_local: bool = False
+
+
+class DiscoverModelsBody(BaseModel):
+    provider: Literal["openai_compatible", "anthropic", "gemini"] = "openai_compatible"
+    base_url: str | None = None
+    api_key_ref: str | None = None
+    inline_api_key: str | None = Field(default=None, repr=False)
+    proxy_mode: Literal["system", "custom", "direct"] = "system"
+    include_all: bool = False
 
 
 # ------------------------------------------------------------------
@@ -88,8 +97,8 @@ async def store_api_key(
     ctx: AppContext = Depends(require_god),
 ) -> dict[str, Any]:
     raw_name = (body.key_name or body.key_ref or "default").strip()
-    if raw_name.startswith(("vault:", "env:")):
-        raw_name = raw_name.split(":", 1)[1]
+    if raw_name.lower().startswith(("vault:", "mem:", "env:")):
+        raw_name = raw_name.split(":", 1)[1].strip()
     masked = ctx.key_vault.set_key(
         raw_name,
         body.api_key.strip(),
@@ -103,14 +112,33 @@ async def list_api_keys(ctx: AppContext = Depends(require_god)) -> dict[str, Any
     raw_list = ctx.key_vault.list_configured_refs()
     normalized = [
         {
-            "key_ref": item.get("ref") or item.get("key_ref") or f"vault:{item.get('name', '')}",
-            "name": item.get("name", ""),
+            "key_ref": item.get("ref") or item.get("key_ref") or f"vault:{item.get('key_name') or item.get('name', '')}",
+            "name": item.get("key_name") or item.get("name") or "",
             "masked": item.get("preview") or item.get("masked") or "****",
             "source": item.get("source", "memory"),
         }
         for item in raw_list
     ]
     return {"keys": normalized}
+
+
+@router.post("/god/models")
+async def discover_api_models(
+    body: DiscoverModelsBody,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    from server.adapters.api_hosted import discover_provider_models
+
+    return await discover_provider_models(
+        provider=body.provider,
+        base_url=body.base_url,
+        api_key_ref=body.api_key_ref,
+        inline_api_key=body.inline_api_key,
+        proxy_mode=body.proxy_mode,
+        include_all=body.include_all,
+        key_vault=ctx.key_vault,
+        settings=ctx.settings,
+    )
 
 
 @router.delete("/god/keys/{key_name}")
@@ -271,9 +299,7 @@ async def god_nudge_seat(
 ) -> dict[str, Any]:
     actor = await ctx.match_manager.get_actor(match_id)
     base_url = resolve_request_base_url(request, ctx.settings)
-    res = await actor.nudge_seat(seat_id, base_url=base_url)
-    res.setdefault("nudge_command", res.get("nudge_command_ps", ""))
-    return res
+    return await _nudge_actor_seat(ctx, actor, seat_id, base_url=base_url)
 
 
 @router.post("/matches/{match_id}/god/seats/{seat_id}/handoff")
@@ -291,8 +317,8 @@ async def god_handoff_seat(
     inline_key = cfg.pop("inline_api_key", None) or cfg.pop("api_key", None)
     if isinstance(inline_key, str) and inline_key.strip():
         key_name = cfg.get("api_key_ref") or f"{seat_id}_inline"
-        if isinstance(key_name, str) and key_name.startswith(("vault:", "env:")):
-            key_name = key_name.split(":", 1)[1]
+        if isinstance(key_name, str) and key_name.lower().startswith(("vault:", "mem:", "env:")):
+            key_name = key_name.split(":", 1)[1].strip()
         ctx.key_vault.set_key(str(key_name), inline_key.strip())
         cfg["api_key_ref"] = f"vault:{key_name}"
 
@@ -427,7 +453,7 @@ async def god_generic_command(
         await actor.abort(reason=str(cmd.params.get("reason") or "Aborted by God"))
         return {"match": actor.build_match_summary_locked()}
     if c == "nudge_seat" and cmd.target_seat_id:
-        return await actor.nudge_seat(cmd.target_seat_id, base_url=base_url)
+        return await _nudge_actor_seat(ctx, actor, cmd.target_seat_id, base_url=base_url)
     if c == "force_skip_seat" and cmd.target_seat_id:
         res = await actor.force_skip_seat(cmd.target_seat_id)
         return {"skipped": True, "result": _safe_step_result(res)}
@@ -451,6 +477,44 @@ async def god_generic_command(
             base_url=base_url,
         )
     return {"ok": False, "reason": f"Unsupported or incomplete command: {c}"}
+
+
+async def _nudge_actor_seat(
+    ctx: AppContext,
+    actor: Any,
+    seat_id: str,
+    *,
+    base_url: str,
+) -> dict[str, Any]:
+    async with actor._lock:
+        actor._require_seat(seat_id)
+        pkt = (
+            actor._build_turn_packet_locked(seat_id)
+            if actor._is_seat_turn_locked(seat_id)
+            else None
+        )
+        prompt_info = actor.get_join_prompts_for_seat(seat_id, base_url=base_url)
+    try:
+        nudge_res = await ctx.seat_manager.nudge_seat(
+            actor.match.match_id,
+            seat_id,
+            current_packet=pkt,
+            base_url=base_url,
+        )
+    except TypeError:
+        nudge_res = await ctx.seat_manager.nudge_seat(
+            actor.match.match_id,
+            seat_id,
+            current_packet=pkt,
+        )
+    prompts = prompt_info.get("prompts") or {}
+    out = dict(nudge_res)
+    if prompts.get("nudge_command_ps"):
+        out["nudge_command_ps"] = prompts["nudge_command_ps"]
+    if prompts.get("nudge_command_bash"):
+        out["nudge_command_bash"] = prompts["nudge_command_bash"]
+    out.setdefault("nudge_command", out.get("nudge_command_ps", ""))
+    return out
 
 
 def _safe_step_result(res: dict[str, Any]) -> dict[str, Any]:

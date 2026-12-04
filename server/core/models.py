@@ -225,6 +225,8 @@ class ThinkingProgressEvent(BaseModel):
     elapsed_sec: float = 0.0
     stream_chars: int = 0
     estimated_tps: float | None = None
+    preview_text: str | None = None
+    reasoning_preview: str | None = None
 
 
 class SeatUsageDelta(BaseModel):

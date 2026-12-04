@@ -11,6 +11,8 @@ import type {
   Thought,
   ViewProjection,
 } from "../api/types";
+import type { SeatProgress } from "../api/matchFeed";
+import type { SfxName, SpeakLine } from "../ui/audio";
 
 export interface StageProps {
   manifest: GameManifest | null;
@@ -30,6 +32,20 @@ export interface StageProps {
   /** revealed identities overlay toggle (god) */
   reveal: boolean;
   compact?: boolean;
+  /**
+   * true while the viewer watches the live feed as it happens (not a replay scrub, not an
+   * old finished match): the stage may choreograph freshly resolved turns and play sounds.
+   */
+  live?: boolean;
+  /** god-only live streaming telemetry per thinking seat (drafts, reasoning preview, timer) */
+  progress?: Record<string, SeatProgress>;
+}
+
+/** what the shell should do when a fresh live event arrives */
+export interface EventCue {
+  sfx?: SfxName;
+  /** a line for the ordered speech queue (only read when the viewer enabled voice) */
+  line?: SpeakLine;
 }
 
 export interface ComposerProps {
@@ -69,6 +85,16 @@ export interface StagePlugin {
   seatOut?: (view: ViewProjection | null, seatId: string) => boolean;
   /** icon/tone for a domain event in the feed */
   eventStyle?: (e: DomainEvent) => { icon?: string; tone?: SeatTag["tone"] } | undefined;
+  /**
+   * sound / voice for a fresh live event (never called for snapshot catch-up or replay).
+   * Events the stage choreographs itself should return undefined here to avoid double cues.
+   */
+  eventCue?: (e: DomainEvent) => EventCue | undefined;
+  /**
+   * recommended config overrides for new matches; the setup page applies each key only
+   * when the manifest's config_schema actually declares it
+   */
+  setupDefaults?: Record<string, unknown>;
   /** human labels for action_type / field names / enum values */
   labels?: { actions?: Record<string, string>; fields?: Record<string, string>; enums?: Record<string, string> };
   /** stage-specific hero accent for lobby cards */

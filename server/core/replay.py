@@ -88,6 +88,7 @@ class ReplayEngine:
                         "turn_seq": ev.turn_seq,
                         "seat_id": ev.actor_seat_id or ev.payload.get("seat_id"),
                         "inner_thought": ev.payload.get("inner_thought", ""),
+                        "reasoning_text": ev.payload.get("reasoning_text"),
                         "timestamp": ev.timestamp.isoformat(),
                     }
                 )
