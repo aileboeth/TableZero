@@ -19,6 +19,7 @@ import time
 from collections import deque
 from typing import Any
 
+from server.adapters.werewolf_bot import WerewolfBotBrain
 from server.core.adapter_api import AdapterCallbacks
 from server.core.errors import ArenaError, ErrorCode
 from server.core.models import (
@@ -191,11 +192,12 @@ class RuleBotSeatAdapter:
         self._paused_packet: TurnPacket | None = None
         self._exited: bool = False
 
-        # Per-seat memory for space_impostor heuristics
+        # Per-seat memory for space_impostor & werewolf heuristics
         self._suspicion: dict[str, int] = {}
         self._cleared_seats: set[str] = set()
         self._recent_clues: list[str] = []
         self._visited_rooms: list[str] = []
+        self._werewolf_brain: WerewolfBotBrain = WerewolfBotBrain()
 
     async def bind(
         self,
@@ -223,6 +225,7 @@ class RuleBotSeatAdapter:
         self._cleared_seats.clear()
         self._recent_clues.clear()
         self._visited_rooms.clear()
+        self._werewolf_brain.bind(match_id, seat_id, self._rng)
 
     async def unbind(self) -> None:
         await self._cancel_active_task()
@@ -449,6 +452,10 @@ class RuleBotSeatAdapter:
         # 1. Game-specific smart strategy
         if packet.view.game_id == "space_impostor":
             primary = self._decide_space_impostor(packet)
+            if primary is not None:
+                candidates.append(primary)
+        elif packet.view.game_id == "werewolf":
+            primary = self._werewolf_brain.decide(packet)
             if primary is not None:
                 candidates.append(primary)
 

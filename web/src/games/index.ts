@@ -2,5 +2,7 @@
 // the shell's GenericStage + schema-driven action forms.
 import { registerStage } from "../shell/stage/registry";
 import { spaceImpostorStage } from "./space_impostor";
+import { werewolfStage } from "./werewolf";
 
 registerStage(spaceImpostorStage);
+registerStage(werewolfStage);
