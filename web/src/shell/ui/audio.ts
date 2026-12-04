@@ -1,7 +1,9 @@
-// Procedural sound effects (pure Web Audio, no asset files) + an ordered speech queue.
+// Procedural sound effects (pure Web Audio, no asset files) + an ordered speech queue
+// supporting both browser Web Speech and remote/voice-cloning TTS via the God TTS bridge.
 // Generic on purpose: sound names describe the sound, never a game concept. Games decide
 // which sound fits which of their events (StagePlugin.eventCue, or their own stage code).
 import { useSyncExternalStore } from "react";
+import { API_BASE, api, godToken } from "../api/client";
 
 export type SfxName =
   | "step" // soft wooden footstep tick
@@ -14,13 +16,22 @@ export type SfxName =
   | "chord"; // celebratory chord
 
 /* ─────────────── preferences (persisted per browser) ─────────────── */
-type Prefs = { sfx: boolean; voice: boolean };
+export type VoiceScope = "highlights" | "all";
+type Prefs = { sfx: boolean; voice: boolean; voiceScope: VoiceScope };
 const PREF_KEY = "tz.audio.v1";
+const HIGHLIGHT_SPEECH_KINDS = new Set(["moderator", "announcement", "system"]);
 function loadPrefs(): Prefs {
-  const def: Prefs = { sfx: true, voice: false };
+  const def: Prefs = { sfx: true, voice: false, voiceScope: "highlights" };
   try {
     const raw = localStorage.getItem(PREF_KEY);
-    if (raw) return { ...def, ...JSON.parse(raw) };
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        ...def,
+        ...parsed,
+        voiceScope: parsed?.voiceScope === "all" ? "all" : "highlights",
+      };
+    }
   } catch {
     /* private mode / blocked storage */
   }
@@ -47,6 +58,134 @@ export function setAudioPrefs(p: Partial<Prefs>) {
 }
 export function useAudioPrefs(): Prefs {
   return useSyncExternalStore(subscribe, () => prefs);
+}
+
+/* ─────────────── TTS configuration (synced with backend God bridge) ─────────────── */
+export type TtsMode = "browser" | "openai_compatible" | "custom_clone";
+
+export interface TtsConfig {
+  mode: TtsMode;
+  base_url: string;
+  api_key_ref: string;
+  model: string;
+  moderator_voice: string;
+  default_voice: string;
+  seat_voices: Record<string, string>;
+  speed: number;
+  timeout_sec: number;
+}
+
+export const DEFAULT_TTS_CONFIG: TtsConfig = {
+  mode: "browser",
+  base_url: "",
+  api_key_ref: "",
+  model: "tts-1",
+  moderator_voice: "zh-narrator",
+  default_voice: "alloy",
+  seat_voices: {},
+  speed: 1.0,
+  timeout_sec: 20.0,
+};
+
+function normalizeTtsConfig(raw?: Partial<TtsConfig> | null): TtsConfig {
+  const mode: TtsMode =
+    raw?.mode === "openai_compatible" || raw?.mode === "custom_clone" || raw?.mode === "browser"
+      ? raw.mode
+      : DEFAULT_TTS_CONFIG.mode;
+  const speedNum = typeof raw?.speed === "number" && Number.isFinite(raw.speed) ? raw.speed : DEFAULT_TTS_CONFIG.speed;
+  const timeoutNum =
+    typeof raw?.timeout_sec === "number" && Number.isFinite(raw.timeout_sec) ? raw.timeout_sec : DEFAULT_TTS_CONFIG.timeout_sec;
+  const seatVoices: Record<string, string> = {};
+  if (raw?.seat_voices && typeof raw.seat_voices === "object") {
+    for (const [k, v] of Object.entries(raw.seat_voices)) {
+      if (typeof v === "string" && v.trim()) seatVoices[k] = v.trim();
+    }
+  }
+  return {
+    mode,
+    base_url: typeof raw?.base_url === "string" ? raw.base_url.trim() : "",
+    api_key_ref: typeof raw?.api_key_ref === "string" ? raw.api_key_ref.trim() : "",
+    model: typeof raw?.model === "string" && raw.model.trim() ? raw.model.trim() : DEFAULT_TTS_CONFIG.model,
+    moderator_voice:
+      typeof raw?.moderator_voice === "string" && raw.moderator_voice.trim()
+        ? raw.moderator_voice.trim()
+        : DEFAULT_TTS_CONFIG.moderator_voice,
+    default_voice:
+      typeof raw?.default_voice === "string" && raw.default_voice.trim()
+        ? raw.default_voice.trim()
+        : DEFAULT_TTS_CONFIG.default_voice,
+    seat_voices: seatVoices,
+    speed: Math.min(2.0, Math.max(0.5, speedNum)),
+    timeout_sec: Math.min(120, Math.max(3, timeoutNum)),
+  };
+}
+
+let ttsConfig: TtsConfig = { ...DEFAULT_TTS_CONFIG };
+let customBackendOverride = false;
+
+// Circuit breaker for remote TTS: after consecutive failures, temporarily bypass remote fetches
+// and go straight to browser speech instead of stalling every line for the full HTTP timeout.
+const REMOTE_TTS_FAIL_THRESHOLD = 2;
+const REMOTE_TTS_BASE_COOLDOWN_MS = 60_000;
+const REMOTE_TTS_MAX_COOLDOWN_MS = 300_000;
+let remoteConsecutiveFailures = 0;
+let remoteBypassUntil = 0;
+
+export function resetRemoteTtsCircuit() {
+  remoteConsecutiveFailures = 0;
+  remoteBypassUntil = 0;
+}
+
+function isRemoteTtsEnabled(cfg: TtsConfig): boolean {
+  return (cfg.mode === "openai_compatible" || cfg.mode === "custom_clone") && cfg.base_url.trim().length > 0;
+}
+
+function applyTtsBackend(cfg: TtsConfig) {
+  if (customBackendOverride) return;
+  backend = isRemoteTtsEnabled(cfg) ? remoteSpeechWithFallback : browserSpeech;
+}
+
+export function getTtsConfig(): TtsConfig {
+  return ttsConfig;
+}
+
+export function useTtsConfig(): TtsConfig {
+  return useSyncExternalStore(subscribe, () => ttsConfig);
+}
+
+/** Loads persisted TTS settings from the backend God bridge (silently ignores offline/unauth errors). */
+export async function syncTtsConfig(): Promise<TtsConfig> {
+  try {
+    const res = await api.god<{ config?: Partial<TtsConfig> }>("GET", "/api/v1/god/tts/config");
+    if (res?.config) {
+      const prev = ttsConfig;
+      ttsConfig = normalizeTtsConfig(res.config);
+      if (
+        prev.mode !== ttsConfig.mode ||
+        prev.base_url !== ttsConfig.base_url ||
+        prev.api_key_ref !== ttsConfig.api_key_ref
+      ) {
+        resetRemoteTtsCircuit();
+      }
+      applyTtsBackend(ttsConfig);
+      emit();
+    }
+  } catch {
+    /* offline, seat view without god token, or backend unavailable: stay on current backend */
+  }
+  return ttsConfig;
+}
+
+/** Persists TTS settings to the backend God bridge and immediately updates the active speech backend. */
+export async function saveTtsConfig(cfg: TtsConfig): Promise<TtsConfig> {
+  const payload = normalizeTtsConfig(cfg);
+  const res = await api.god<{ config?: Partial<TtsConfig> }>("PUT", "/api/v1/god/tts/config", payload);
+  ttsConfig = normalizeTtsConfig(res?.config ?? payload);
+  customBackendOverride = false;
+  resetRemoteTtsCircuit();
+  applyTtsBackend(ttsConfig);
+  emit();
+  return ttsConfig;
 }
 
 /* ─────────────── AudioContext (unlocked on the first user gesture) ─────────────── */
@@ -89,6 +228,7 @@ export function armAudio() {
     window.speechSynthesis.getVoices();
     window.speechSynthesis.addEventListener?.("voiceschanged", () => (voices = null));
   }
+  void syncTtsConfig();
 }
 
 function env(g: GainNode, t: number, peak: number, attack: number, release: number) {
@@ -197,24 +337,19 @@ export function playSfx(name: SfxName) {
 export interface SpeakLine {
   seatId: string;
   text: string;
-  /** free-form tag from the game, e.g. "speech" / "last_words" / "comment" */
+  /** free-form tag from the game, e.g. "moderator" / "speech" / "last_words" / "comment" */
   kind: string;
+  /** optional human-readable seat label for remote TTS voice lookup */
+  seatName?: string;
+  /** optional explicit voice id override */
+  voiceId?: string;
 }
 /** Reads one line aloud and resolves when it is done (or aborted). */
 export type SpeechBackend = (line: SpeakLine, signal: AbortSignal) => Promise<void>;
 
-/*
- * Swap in a remote TTS later in a few lines, e.g.:
- *   setSpeechBackend(async (line, signal) => {
- *     const r = await fetch("/api/v1/tts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(line), signal });
- *     const a = new Audio(URL.createObjectURL(await r.blob()));
- *     signal.addEventListener("abort", () => a.pause());
- *     await a.play();
- *     await new Promise((res) => (a.onended = res));
- *   });
- */
 let backend: SpeechBackend = browserSpeech;
 export function setSpeechBackend(b: SpeechBackend) {
+  customBackendOverride = true;
   backend = b;
 }
 
@@ -222,8 +357,17 @@ const queue: SpeakLine[] = [];
 let speaking: SpeakLine | null = null;
 let abort: AbortController | null = null;
 
-export function speakLine(line: SpeakLine) {
-  if (!prefs.voice || !line.text.trim()) return;
+export function speakLine(line: SpeakLine, opts?: { force?: boolean }) {
+  if (!line.text.trim()) return;
+  if (!opts?.force) {
+    if (!prefs.voice) return;
+    if (prefs.voiceScope === "highlights" && !HIGHLIGHT_SPEECH_KINDS.has(line.kind)) return;
+  }
+  if (opts?.force) {
+    resetRemoteTtsCircuit();
+    unlockAudio();
+    stopSpeech();
+  }
   queue.push(line);
   if (queue.length > 12) queue.splice(0, queue.length - 12); // never fall minutes behind
   void pump();
@@ -262,7 +406,127 @@ export function useSpeakingSeat(): string | null {
   return useSyncExternalStore(subscribe, () => speaking?.seatId ?? null);
 }
 
-/* default backend: the browser's own zh-CN voices, a distinct pitch/rate per seat */
+/* ─────────────── remote TTS backend with automatic browser fallback ─────────────── */
+async function remoteSpeechWithFallback(line: SpeakLine, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
+  if (!isRemoteTtsEnabled(ttsConfig)) {
+    return browserSpeech(line, signal);
+  }
+  if (remoteBypassUntil > Date.now()) {
+    return browserSpeech(line, signal);
+  }
+
+  const reqCtrl = new AbortController();
+  const timeoutMs = Math.max(4000, Math.round((ttsConfig.timeout_sec || 20) * 1000) + 2000);
+  const timer = window.setTimeout(() => reqCtrl.abort(), timeoutMs);
+  const onParentAbort = () => reqCtrl.abort();
+  signal.addEventListener("abort", onParentAbort, { once: true });
+
+  try {
+    const tok = await godToken();
+    const res = await fetch(API_BASE + "/api/v1/god/tts/speak", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-God-Token": tok,
+      },
+      body: JSON.stringify({
+        text: line.text.slice(0, 500),
+        seat_id: line.seatId,
+        seat_name: line.seatName,
+        kind: line.kind,
+        voice_id: line.voiceId,
+      }),
+      signal: reqCtrl.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    if (!blob || blob.size === 0) {
+      throw new Error("Empty audio payload");
+    }
+    window.clearTimeout(timer);
+    remoteConsecutiveFailures = 0;
+    remoteBypassUntil = 0;
+    if (signal.aborted) return;
+    await playAudioBlob(blob, line.text.length, signal);
+  } catch (err) {
+    window.clearTimeout(timer);
+    if (signal.aborted) return;
+    remoteConsecutiveFailures += 1;
+    if (remoteConsecutiveFailures >= REMOTE_TTS_FAIL_THRESHOLD) {
+      const backoffFactor = Math.min(8, 2 ** (remoteConsecutiveFailures - REMOTE_TTS_FAIL_THRESHOLD));
+      const cooldownMs = Math.min(REMOTE_TTS_MAX_COOLDOWN_MS, REMOTE_TTS_BASE_COOLDOWN_MS * backoffFactor);
+      remoteBypassUntil = Date.now() + cooldownMs;
+      console.warn(
+        `[TableZero TTS] Remote TTS failed ${remoteConsecutiveFailures}x in a row; bypassing remote TTS for ${Math.round(cooldownMs / 1000)}s and using browser speech:`,
+        err,
+      );
+    } else {
+      console.warn("[TableZero TTS] Remote TTS failed, falling back to browser speech:", err);
+    }
+    await browserSpeech(line, signal);
+  } finally {
+    window.clearTimeout(timer);
+    signal.removeEventListener("abort", onParentAbort);
+  }
+}
+
+function playAudioBlob(blob: Blob, textLen: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    let settled = false;
+
+    const cleanup = () => {
+      window.clearTimeout(watchdog);
+      signal.removeEventListener("abort", onAbort);
+      audio.onended = null;
+      audio.onerror = null;
+      try {
+        audio.pause();
+        audio.src = "";
+      } catch {
+        /* ignore */
+      }
+      URL.revokeObjectURL(url);
+    };
+
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const onAbort = () => {
+      done();
+    };
+
+    // Timeout fallback if browser fails to fire onended
+    const watchdog = window.setTimeout(done, 6000 + Math.max(textLen, 10) * 420);
+    audio.onended = done;
+    audio.onerror = () => fail(new Error("Audio element playback error"));
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    if (signal.aborted) {
+      done();
+      return;
+    }
+
+    audio.play().catch(fail);
+  });
+}
+
+/* ─────────────── default backend: browser zh-CN voices ─────────────── */
 let voices: SpeechSynthesisVoice[] | null = null;
 function zhVoices(): SpeechSynthesisVoice[] {
   if (voices && voices.length) return voices;
@@ -283,30 +547,49 @@ function hash(s: string) {
 
 function browserSpeech(line: SpeakLine, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
     const synth = window.speechSynthesis;
     if (!synth) return resolve();
     const u = new SpeechSynthesisUtterance(line.text.slice(0, 400));
     const vs = zhVoices();
-    const h = hash(line.seatId);
-    if (vs.length) u.voice = vs[h % Math.min(vs.length, 4)];
-    u.lang = u.voice?.lang ?? "zh-CN";
-    u.pitch = 0.8 + ((h >> 3) % 9) * 0.06; // 0.80 – 1.28
-    u.rate = 1.02 + ((h >> 7) % 5) * 0.05; // 1.02 – 1.22
+    const speedScale = Math.min(1.5, Math.max(0.7, ttsConfig.speed || 1.0));
+    const isModerator = line.seatId === "moderator" || line.kind === "moderator";
+
+    if (isModerator) {
+      // Calm, deeper narrator cadence clearly distinct from player seats
+      if (vs.length) u.voice = vs[0];
+      u.lang = u.voice?.lang ?? "zh-CN";
+      u.pitch = 0.9;
+      u.rate = Math.min(2.0, Math.max(0.5, 1.02 * speedScale));
+    } else {
+      const h = hash(line.seatId);
+      if (vs.length) u.voice = vs[h % Math.min(vs.length, 4)];
+      u.lang = u.voice?.lang ?? "zh-CN";
+      u.pitch = 0.8 + ((h >> 3) % 9) * 0.06; // 0.80 – 1.28
+      u.rate = Math.min(2.0, Math.max(0.5, (1.02 + ((h >> 7) % 5) * 0.05) * speedScale));
+    }
+
     let done = false;
+    const onAbort = () => {
+      try {
+        synth.cancel();
+      } catch {
+        /* ignore */
+      }
+      finish();
+    };
     const finish = () => {
       if (done) return;
       done = true;
-      clearTimeout(guard);
+      clearTimeout(watchdog);
+      signal.removeEventListener("abort", onAbort);
       resolve();
     };
     // some engines never fire onend: give up after a generous estimate
-    const guard = setTimeout(finish, 4000 + line.text.length * 320);
+    const watchdog = setTimeout(finish, 4000 + line.text.length * 320);
     u.onend = finish;
     u.onerror = finish;
-    signal.addEventListener("abort", () => {
-      synth.cancel();
-      finish();
-    });
+    signal.addEventListener("abort", onAbort, { once: true });
     synth.speak(u);
   });
 }

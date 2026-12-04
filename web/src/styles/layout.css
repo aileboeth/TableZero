@@ -1,20 +1,70 @@
 .room-grid {
   display: grid;
-  grid-template-columns: 272px minmax(0, 1fr) 360px;
+  grid-template-columns: 256px minmax(0, 1fr) 356px;
+}
+.room-grid.observe-compact {
+  grid-template-columns: 256px minmax(0, 1fr) 336px;
+}
+.room-grid.observe-collapsed {
+  grid-template-columns: 256px minmax(0, 1fr);
 }
 .seat-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 400px;
 }
-/* wide screens: room for actions and inner thoughts side by side */
+
+.room-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-0);
+  min-width: 0;
+}
+.header-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+.header-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--line-2);
+  flex: none;
+}
+.room-observe-aside {
+  padding: 14px 16px 14px 10px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* wide screens: room for actions and inner thoughts side by side unless compact theater mode */
 @media (min-width: 1500px) {
   .room-grid {
-    grid-template-columns: 268px minmax(0, 1fr) 560px;
+    grid-template-columns: 260px minmax(0, 1fr) 520px;
+  }
+  .room-grid.observe-compact {
+    grid-template-columns: 256px minmax(0, 1fr) 348px;
+  }
+  .room-grid.observe-collapsed {
+    grid-template-columns: 260px minmax(0, 1fr);
   }
 }
 @media (max-width: 1280px) {
   .room-grid {
-    grid-template-columns: 236px minmax(0, 1fr) 320px;
+    grid-template-columns: 232px minmax(0, 1fr) 310px;
+  }
+  .room-grid.observe-compact {
+    grid-template-columns: 232px minmax(0, 1fr) 300px;
+  }
+  .room-grid.observe-collapsed {
+    grid-template-columns: 232px minmax(0, 1fr);
   }
 }
 @media (max-width: 1060px) {
@@ -22,12 +72,17 @@
     overflow: auto;
   }
   .room-grid,
+  .room-grid.observe-compact,
+  .room-grid.observe-collapsed,
   .seat-grid {
     grid-template-columns: 1fr;
     grid-auto-rows: minmax(420px, auto);
   }
   .setup-grid {
     grid-template-columns: 1fr !important;
+  }
+  .header-sep {
+    display: none;
   }
 }
 

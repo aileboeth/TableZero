@@ -142,7 +142,8 @@ class MatchLimits(BaseModel):
     max_rounds: int = 30
     max_total_turns: int = 300
     max_consecutive_system_steps: int = 16
-    default_turn_timeout_sec: int = 300  # 0 = unlimited; >= API default 240s
+    default_turn_timeout_sec: int = 0  # 0 = unlimited for API/Human/Bot; CLI/MCP use external_turn_timeout_sec
+    external_turn_timeout_sec: int = 300  # safety timeout for CLI/MCP seats when default_turn_timeout_sec == 0
     poll_timeout_sec: int = 45
     max_consecutive_invalid_actions_cli: int = 5
     max_consecutive_invalid_actions_api: int = 3
@@ -377,6 +378,7 @@ class DomainEvent(BaseModel):
     actor_seat_id: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
     summary_text: str = ""
+    hidden_phase: bool = False
 
 
 # ============================================================================

@@ -91,6 +91,16 @@ logger = logging.getLogger(__name__)
 
 PostLockFn = Callable[[], Awaitable[None]]
 
+_HIDDEN_PHASE_ID = "hidden_phase"
+_HIDDEN_PHASE_LABEL = "暗夜/隐蔽阶段（请等待）"
+_HIDDEN_MASKED_PRESENCE_STATES: frozenset[SeatPresenceState] = frozenset(
+    {
+        SeatPresenceState.WAITING_ACTION,
+        SeatPresenceState.THINKING,
+        SeatPresenceState.SUBMITTED,
+    }
+)
+
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
@@ -164,7 +174,12 @@ class MatchActor:
             if seat is not None:
                 seat.presence_state = snapshot.state
                 seat.last_seen_at = utc_now()
-            await self.ws_hub.broadcast_seat_presence(self.match.match_id, snapshot)
+            hide_active = self._is_hidden_phase_locked()
+            await self.ws_hub.broadcast_seat_presence(
+                self.match.match_id,
+                snapshot,
+                hide_active_from_seats=hide_active,
+            )
 
         async def _on_thinking_progress(progress: ThinkingProgressEvent) -> None:
             await self.ws_hub.broadcast_thinking_progress(self.match.match_id, progress)
@@ -353,6 +368,8 @@ class MatchActor:
                 init_phase_id = init_res.next_phase.phase_id if init_res.next_phase else "setup"
                 init_phase_label = init_res.next_phase.phase_label if init_res.next_phase else "Setup"
 
+                init_policy = self.plugin.get_turn_policy(self.game_state)
+                init_is_hidden = init_policy.pending_visibility == PendingVisibility.HIDDEN
                 init_events = [
                     self._make_event(
                         event_type=d.event_type,
@@ -362,6 +379,7 @@ class MatchActor:
                         summary_text=d.summary_text,
                         round_no=init_round,
                         phase_id=init_phase_id,
+                        hidden_phase=init_is_hidden,
                     )
                     for d in init_res.events
                 ]
@@ -525,8 +543,13 @@ class MatchActor:
                 seat.presence_state = snapshot.state
             await self.store.save_seat(self.match.match_id, seat)
             rules_static = self.get_rules_prompt()
+            hide_active = self._is_hidden_phase_locked()
 
-        await self.ws_hub.broadcast_seat_presence(self.match.match_id, snapshot)
+        await self.ws_hub.broadcast_seat_presence(
+            self.match.match_id,
+            snapshot,
+            hide_active_from_seats=hide_active,
+        )
 
         if wait:
             resp = await self.wait_for_turn(
@@ -924,10 +947,11 @@ class MatchActor:
 
                     post_lock.append(_emit_thought)
 
-                # Public submission light (NEVER contains action payload!)
+                is_hidden_phase = phase.policy.pending_visibility == PendingVisibility.HIDDEN
+                # Submission light (NEVER contains action payload; hidden phases stay god_only)
                 submitted_ev = self._make_event(
                     event_type="core.seat_submitted",
-                    visibility=VisibilityScope(scope="public"),
+                    visibility=VisibilityScope(scope="god_only" if is_hidden_phase else "public"),
                     actor_seat_id=seat_id,
                     payload={
                         "seat_id": seat_id,
@@ -968,17 +992,20 @@ class MatchActor:
                 )
 
                 cap_submitted = list(phase.submitted_seats)
+                cap_hide_active = is_hidden_phase
 
                 async def _broadcast_sub_presence(
                     _p: SeatPresenceSnapshot = presence_snap,
                     _subs: list[str] = cap_submitted,
                     _staged: dict[str, Any] | None = staged_payload,
+                    _hide: bool = cap_hide_active,
                 ) -> None:
                     await self.ws_hub.broadcast_seat_presence(
                         self.match.match_id,
                         _p,
                         submitted_seats=_subs,
                         god_pending_action=_staged,
+                        hide_active_from_seats=_hide,
                     )
 
                 post_lock.append(_broadcast_sub_presence)
@@ -1006,6 +1033,23 @@ class MatchActor:
                         step_res = self.plugin.resolve_batch(self.game_state, batch, ctx)
                         await self._complete_step_and_open_next_locked(step_res, post_lock)
                     else:
+                        # If all CLI/MCP seats have already submitted and default_turn_timeout_sec == 0,
+                        # lift the external safety timer so slow-thinking API/Human seats aren't cut off.
+                        if (
+                            phase.policy.timeout_sec is None
+                            and self.match.limits.default_turn_timeout_sec == 0
+                            and phase.deadline_at is not None
+                        ):
+                            remaining_seats = [
+                                s for s in phase.policy.expected_seats if s not in phase.submitted_seats
+                            ]
+                            if self._compute_effective_timeout_sec(
+                                phase.policy,
+                                pending_seats=remaining_seats,
+                            ) == 0:
+                                phase.deadline_at = None
+                                self._remaining_timeout_sec = None
+                                self._cancel_timer()
                         # In-place UPDATE current (match_id, turn_seq) snapshot (zero bloat!)
                         await self.store.update_snapshot_pending(
                             match_id=self.match.match_id,
@@ -1058,6 +1102,7 @@ class MatchActor:
         prev_phase_id = self.match.current_phase.phase_id if self.match.current_phase else ""
         prev_round_no = self.match.current_phase.round_no if self.match.current_phase else 0
         prev_phase_label = self.match.current_phase.phase_label if self.match.current_phase else ""
+        prev_is_hidden = self._is_hidden_phase_locked()
 
         self.game_state = step_res.state
         next_round = step_res.next_phase.round_no if step_res.next_phase else prev_round_no
@@ -1073,6 +1118,7 @@ class MatchActor:
                 summary_text=d.summary_text,
                 round_no=prev_round_no,
                 phase_id=prev_phase_id,
+                hidden_phase=prev_is_hidden,
             )
             for d in step_res.events
         ]
@@ -1105,6 +1151,7 @@ class MatchActor:
                                 summary_text=d.summary_text,
                                 round_no=prev_round_no,
                                 phase_id=prev_phase_id,
+                                hidden_phase=prev_is_hidden,
                             )
                             for d in exit_res.events
                         ],
@@ -1140,6 +1187,8 @@ class MatchActor:
                 enter_res = enter_fn(self.game_state, next_phase_id, ctx)
                 if enter_res is not None:
                     self.game_state = enter_res.state
+                    enter_policy = self.plugin.get_turn_policy(self.game_state)
+                    enter_is_hidden = enter_policy.pending_visibility == PendingVisibility.HIDDEN
                     self._append_and_queue_events(
                         [
                             self._make_event(
@@ -1150,6 +1199,7 @@ class MatchActor:
                                 summary_text=d.summary_text,
                                 round_no=next_round,
                                 phase_id=next_phase_id,
+                                hidden_phase=enter_is_hidden,
                             )
                             for d in enter_res.events
                         ],
@@ -1300,6 +1350,10 @@ class MatchActor:
                         enter_res = enter_fn(self.game_state, cur_phase_id, ctx)
                         if enter_res is not None:
                             self.game_state = enter_res.state
+                            enter_is_hidden = (
+                                self.plugin.get_turn_policy(self.game_state).pending_visibility
+                                == PendingVisibility.HIDDEN
+                            )
                             self._append_and_queue_events(
                                 [
                                     self._make_event(
@@ -1310,6 +1364,7 @@ class MatchActor:
                                         summary_text=d.summary_text,
                                         round_no=cur_round,
                                         phase_id=cur_phase_id,
+                                        hidden_phase=enter_is_hidden,
                                     )
                                     for d in enter_res.events
                                 ],
@@ -1372,9 +1427,10 @@ class MatchActor:
             self._consecutive_invalid_counts.clear()
             self._window_opened_monotonic = time.monotonic()
 
+            is_hidden_phase = policy.pending_visibility == PendingVisibility.HIDDEN
             phase_ev = self._make_event(
                 event_type="core.phase_changed",
-                visibility=VisibilityScope(scope="public"),
+                visibility=VisibilityScope(scope="god_only" if is_hidden_phase else "public"),
                 payload={
                     "round_no": cur_round,
                     "phase_id": cur_phase_id,
@@ -1447,6 +1503,8 @@ class MatchActor:
             cap_presences = [self._seat_presence_snapshot(s) for s in self.match.seats]
 
             cap_turn_mode = policy.mode.value
+            cap_pending_visibility = policy.pending_visibility
+            cap_hide_active = is_hidden_phase
             cap_ev_seq = self.match.event_seq
             cap_seat_views = {
                 s.seat_id: self._render_seat_view_locked(s.seat_id).model_dump(mode="json")
@@ -1468,12 +1526,14 @@ class MatchActor:
                     seat_packets=cap_packets,
                     seat_views=cap_seat_views,
                     event_seq=cap_ev_seq,
+                    pending_visibility=cap_pending_visibility,
                 )
                 for p in cap_presences:
                     await self.ws_hub.broadcast_seat_presence(
                         self.match.match_id,
                         p,
                         submitted_seats=[],
+                        hide_active_from_seats=cap_hide_active,
                     )
                 for sid, pkt in cap_packets.items():
                     await self.seat_manager.dispatch_turn_open(self.match.match_id, sid, pkt)
@@ -1596,11 +1656,16 @@ class MatchActor:
         self._queue_match_state_changed(post_lock, reason=reason)
 
         cap_presences = [self._seat_presence_snapshot(s) for s in self.match.seats]
+        cap_hide_active = self._is_hidden_phase_locked()
 
         async def _dispatch_pause() -> None:
             await self.seat_manager.dispatch_match_paused(self.match.match_id, reason)
             for p in cap_presences:
-                await self.ws_hub.broadcast_seat_presence(self.match.match_id, p)
+                await self.ws_hub.broadcast_seat_presence(
+                    self.match.match_id,
+                    p,
+                    hide_active_from_seats=cap_hide_active,
+                )
 
         post_lock.append(_dispatch_pause)
 
@@ -1654,11 +1719,16 @@ class MatchActor:
                         if sid not in phase.submitted_seats:
                             pending_packets[sid] = self._build_turn_packet_locked(sid)
                 cap_presences = [self._seat_presence_snapshot(s) for s in self.match.seats]
+                cap_hide_active = self._is_hidden_phase_locked()
 
                 async def _dispatch_resume() -> None:
                     await self.seat_manager.dispatch_match_resumed(self.match.match_id)
                     for p in cap_presences:
-                        await self.ws_hub.broadcast_seat_presence(self.match.match_id, p)
+                        await self.ws_hub.broadcast_seat_presence(
+                            self.match.match_id,
+                            p,
+                            hide_active_from_seats=cap_hide_active,
+                        )
                     for sid, pkt in pending_packets.items():
                         await self.seat_manager.dispatch_turn_open(self.match.match_id, sid, pkt)
 
@@ -1796,6 +1866,30 @@ class MatchActor:
                     seat.model_label = model_label
                 await self.store.save_seat(self.match.match_id, seat)
 
+                # Re-evaluate turn timer if adapter changed mid-turn while default_turn_timeout_sec == 0
+                cur_phase = self.match.current_phase
+                if (
+                    self.match.status == MatchStatus.RUNNING
+                    and cur_phase is not None
+                    and cur_phase.policy.timeout_sec is None
+                    and self.match.limits.default_turn_timeout_sec == 0
+                    and seat_id in cur_phase.policy.expected_seats
+                    and seat_id not in cur_phase.submitted_seats
+                ):
+                    pending = [
+                        s for s in cur_phase.policy.expected_seats if s not in cur_phase.submitted_seats
+                    ]
+                    eff_t = self._compute_effective_timeout_sec(cur_phase.policy, pending_seats=pending)
+                    if eff_t == 0 and cur_phase.deadline_at is not None:
+                        cur_phase.deadline_at = None
+                        self._remaining_timeout_sec = None
+                        self._cancel_timer()
+                        await self.store.save_match(self.match)
+                    elif eff_t > 0 and cur_phase.deadline_at is None:
+                        cur_phase.deadline_at = utc_now() + timedelta(seconds=eff_t)
+                        self._schedule_turn_timer(self.match.turn_seq, cur_phase.deadline_at)
+                        await self.store.save_match(self.match)
+
                 ev = self._make_event(
                     event_type="core.seat_adapter_swapped",
                     visibility=VisibilityScope(scope="god_only"),
@@ -1815,6 +1909,7 @@ class MatchActor:
                 )
                 callbacks = self.build_adapter_callbacks()
                 prompts_info = self.get_join_prompts_for_seat(seat_id, base_url=base_url)
+                hide_active = self._is_hidden_phase_locked()
         finally:
             if post_lock:
                 await self._flush_post_lock(post_lock)
@@ -1828,7 +1923,11 @@ class MatchActor:
             callbacks,
             current_packet=current_pkt,
         )
-        await self.ws_hub.broadcast_seat_presence(self.match.match_id, adapter.get_presence())
+        await self.ws_hub.broadcast_seat_presence(
+            self.match.match_id,
+            adapter.get_presence(),
+            hide_active_from_seats=hide_active,
+        )
         return {
             "seat": seat.to_public_info().model_dump(mode="json"),
             **prompts_info,
@@ -2071,6 +2170,10 @@ class MatchActor:
                 continue
 
             self.game_state = card_res.state
+            card_is_hidden = (
+                self.plugin.get_turn_policy(self.game_state).pending_visibility
+                == PendingVisibility.HIDDEN
+            )
             ann = q.announcement or f"【上帝空投】{card_spec.name}：{card_spec.description}"
             vis = VisibilityScope(scope="public" if card_spec.public_announcement else "god_only")
             god_ev = self._make_event(
@@ -2088,6 +2191,7 @@ class MatchActor:
                 summary_text=ann,
                 round_no=cur_round,
                 phase_id=cur_phase_id,
+                hidden_phase=card_is_hidden,
             )
             plugin_events = [
                 self._make_event(
@@ -2098,6 +2202,7 @@ class MatchActor:
                     summary_text=d.summary_text,
                     round_no=cur_round,
                     phase_id=cur_phase_id,
+                    hidden_phase=card_is_hidden,
                 )
                 for d in card_res.events
             ]
@@ -2268,25 +2373,35 @@ class MatchActor:
             seat_view = self._render_seat_view_locked(seat_id)
             visible_all = VisibilityFilter.filter_events(all_events, seat_id)
             visible_missed = VisibilityFilter.filter_events(missed_raw, seat_id)
-            sanitized_presences = {
-                s.seat_id: {
+            is_hidden = self._is_hidden_phase_locked()
+            is_seat_turn = self._is_seat_turn_locked(seat_id)
+
+            sanitized_presences: dict[str, dict[str, Any]] = {}
+            for s in self.match.seats:
+                p_state = s.presence_state
+                raw_p = presences_raw.get(s.seat_id)
+                thinking_since = raw_p.thinking_since_ms if raw_p is not None else None
+                if is_hidden and s.seat_id != seat_id:
+                    if p_state in _HIDDEN_MASKED_PRESENCE_STATES:
+                        p_state = SeatPresenceState.READY
+                    thinking_since = None
+                sanitized_presences[s.seat_id] = {
                     "seat_id": s.seat_id,
                     "adapter_type": s.adapter_type.value,
-                    "state": s.presence_state.value,
+                    "state": p_state.value,
+                    "thinking_since_ms": thinking_since,
                     "stream_stage": "idle",
                     "stream_chars": 0,
                 }
-                for s in self.match.seats
-            }
+
             turn_pkt = (
                 self._build_turn_packet_locked(seat_id).model_dump(mode="json")
-                if self._is_seat_turn_locked(seat_id)
+                if is_seat_turn
                 else None
             )
-            # Strip god-only fields from match_summary for seat viewers
-            seat_match_summary = {
-                k: v for k, v in match_summary.items() if k != "queued_interventions"
-            }
+            # Strip god-only fields & mask hidden-phase state from match_summary for seat viewers
+            seat_match_summary = self.build_seat_match_summary_locked(seat_id, base_summary=match_summary)
+
             snapshot_payload = {
                 "role": "seat",
                 "seat_id": seat_id,
@@ -2300,6 +2415,51 @@ class MatchActor:
                 "last_event_seq": self.match.event_seq,
             }
             return snapshot_payload, visible_missed, []
+
+    def build_seat_match_summary_locked(
+        self,
+        seat_id: str,
+        *,
+        base_summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build a seat-isolated match summary (strips god-only config & masks HIDDEN phases)."""
+        match_summary = base_summary if base_summary is not None else self.build_match_summary_locked()
+        is_hidden = self._is_hidden_phase_locked()
+        is_seat_turn = self._is_seat_turn_locked(seat_id)
+
+        seat_match_summary = copy.deepcopy(
+            {k: v for k, v in match_summary.items() if k != "queued_interventions"}
+        )
+        if isinstance(seat_match_summary.get("config"), dict):
+            seat_match_summary["config"] = {
+                k: v
+                for k, v in seat_match_summary["config"].items()
+                if k != "role_assignments"
+            }
+        if is_hidden:
+            masked_state_values = {st.value for st in _HIDDEN_MASKED_PRESENCE_STATES}
+            for s_info in seat_match_summary.get("seats", []):
+                if (
+                    s_info.get("seat_id") != seat_id
+                    and s_info.get("presence_state") in masked_state_values
+                ):
+                    s_info["presence_state"] = SeatPresenceState.READY.value
+            cur_phase_dict = seat_match_summary.get("current_phase")
+            if isinstance(cur_phase_dict, dict):
+                pol_dict = cur_phase_dict.get("policy")
+                if isinstance(pol_dict, dict):
+                    exp_list = pol_dict.get("expected_seats") or []
+                    pol_dict["expected_seats"] = [seat_id] if seat_id in exp_list else []
+                sub_list = cur_phase_dict.get("submitted_seats") or []
+                cur_phase_dict["submitted_seats"] = [seat_id] if seat_id in sub_list else []
+                if not is_seat_turn:
+                    cur_phase_dict["phase_id"] = _HIDDEN_PHASE_ID
+                    cur_phase_dict["phase_label"] = _HIDDEN_PHASE_LABEL
+        return seat_match_summary
+
+    async def get_match_summary_for_seat(self, seat_id: str) -> dict[str, Any]:
+        async with self._lock:
+            return self.build_seat_match_summary_locked(seat_id)
 
     def build_match_summary_locked(self) -> dict[str, Any]:
         return {
@@ -2343,6 +2503,12 @@ class MatchActor:
             raise SeatNotFoundError(seat_id, self.match.match_id)
         return seat
 
+    def _is_hidden_phase_locked(self) -> bool:
+        return bool(
+            self.match.current_phase
+            and self.match.current_phase.policy.pending_visibility == PendingVisibility.HIDDEN
+        )
+
     def _is_seat_turn_locked(self, seat_id: str) -> bool:
         if self.match.status != MatchStatus.RUNNING:
             return False
@@ -2355,7 +2521,7 @@ class MatchActor:
             and seat_id not in self.exited_seats
         )
 
-    def _build_waiting_seats_locked(self) -> list[WaitingSeatInfo]:
+    def _build_waiting_seats_locked(self, *, for_viewer: str = "god") -> list[WaitingSeatInfo]:
         if self.match.status == MatchStatus.LOBBY:
             return [
                 WaitingSeatInfo(
@@ -2369,6 +2535,8 @@ class MatchActor:
             ]
         phase = self.match.current_phase
         if phase is None:
+            return []
+        if for_viewer != "god" and self._is_hidden_phase_locked():
             return []
         elapsed = int(max(0.0, time.monotonic() - self._window_opened_monotonic))
         waiting: list[WaitingSeatInfo] = []
@@ -2437,20 +2605,23 @@ class MatchActor:
         )
         include_role_card = bool(self.game_state) and (resync or not seat.role_card_acked)
         private_role_card = self.get_private_brief(seat_id) if include_role_card else None
+        mask_hidden = self._is_hidden_phase_locked() and not is_your_turn
 
         return TurnPacket(
             match_id=self.match.match_id,
             seat_id=seat_id,
             match_status=self.match.status,
             round_no=phase.round_no if phase else 0,
-            phase_id=phase.phase_id if phase else "lobby",
-            phase_label=phase.phase_label if phase else "Lobby",
+            phase_id=_HIDDEN_PHASE_ID if mask_hidden else (phase.phase_id if phase else "lobby"),
+            phase_label=(
+                _HIDDEN_PHASE_LABEL if mask_hidden else (phase.phase_label if phase else "Lobby")
+            ),
             turn_seq=self.match.turn_seq,
             window_id=phase.window_id if phase else "w_0000",
             turn_token=turn_token,
             turn_policy_mode=phase.policy.mode if phase else TurnMode.SIMULTANEOUS,
             is_your_turn=is_your_turn,
-            waiting_for_seats=self._build_waiting_seats_locked(),
+            waiting_for_seats=self._build_waiting_seats_locked(for_viewer=seat_id),
             cursor_seq=self.match.event_seq,
             delta_events=delta_events,
             view=self._render_seat_view_locked(seat_id),
@@ -2476,18 +2647,22 @@ class MatchActor:
         effective_since = 0 if resync else (since_seq if since_seq is not None else seat.last_acked_event_seq)
         raw_events = self.event_log.read_events(self.match.match_id, since_seq=effective_since)
         delta_events = VisibilityFilter.filter_events(raw_events, seat_id)
-        waiting = self._build_waiting_seats_locked()
+        waiting = self._build_waiting_seats_locked(for_viewer=seat_id)
         cursor = self.match.event_seq
         include_role_card = bool(self.game_state) and (resync or not seat.role_card_acked)
         private_role_card = self.get_private_brief(seat_id) if include_role_card else None
+        is_seat_turn = self._is_seat_turn_locked(seat_id)
+        mask_hidden = self._is_hidden_phase_locked() and not is_seat_turn
 
         base = dict(
             match_id=self.match.match_id,
             seat_id=seat_id,
             match_status=self.match.status,
             round_no=phase.round_no if phase else 0,
-            phase_id=phase.phase_id if phase else "lobby",
-            phase_label=phase.phase_label if phase else "Lobby",
+            phase_id=_HIDDEN_PHASE_ID if mask_hidden else (phase.phase_id if phase else "lobby"),
+            phase_label=(
+                _HIDDEN_PHASE_LABEL if mask_hidden else (phase.phase_label if phase else "Lobby")
+            ),
             turn_seq=self.match.turn_seq,
             cursor_seq=cursor,
             waiting_for_seats=waiting,
@@ -2559,14 +2734,21 @@ class MatchActor:
         summary_text: str = "",
         round_no: int | None = None,
         phase_id: str | None = None,
+        hidden_phase: bool | None = None,
     ) -> DomainEvent:
         self.match.event_seq += 1
         cur_phase = self.match.current_phase
+        resolved_phase_id = (
+            phase_id if phase_id is not None else (cur_phase.phase_id if cur_phase else "lobby")
+        )
+        resolved_hidden = (
+            bool(hidden_phase) if hidden_phase is not None else self._is_hidden_phase_locked()
+        )
         return DomainEvent(
             event_seq=self.match.event_seq,
             match_id=self.match.match_id,
             round_no=round_no if round_no is not None else (cur_phase.round_no if cur_phase else 0),
-            phase_id=phase_id if phase_id is not None else (cur_phase.phase_id if cur_phase else "lobby"),
+            phase_id=resolved_phase_id,
             turn_seq=self.match.turn_seq,
             timestamp=utc_now(),
             event_type=event_type,
@@ -2574,6 +2756,7 @@ class MatchActor:
             actor_seat_id=actor_seat_id,
             payload=dict(payload or {}),
             summary_text=summary_text,
+            hidden_phase=resolved_hidden,
         )
 
     def _append_and_queue_events(
@@ -2632,15 +2815,27 @@ class MatchActor:
             last_heartbeat_ms=_now_ms(),
         )
 
-    def _compute_effective_timeout_sec(self, policy: Any) -> int:
+    def _compute_effective_timeout_sec(
+        self,
+        policy: Any,
+        *,
+        pending_seats: list[str] | None = None,
+    ) -> int:
+        seat_ids = list(pending_seats) if pending_seats is not None else list(policy.expected_seats or [])
+        seats = [s for sid in seat_ids if (s := self.match.get_seat(sid)) is not None]
         # Pure human turns never time out (per 02 section 5.2)
-        if policy.expected_seats:
-            seats = [self.match.get_seat(sid) for sid in policy.expected_seats]
-            if seats and all(s is not None and s.adapter_type == AdapterType.HUMAN_WEB for s in seats):
-                return 0
+        if seats and all(s.adapter_type == AdapterType.HUMAN_WEB for s in seats):
+            return 0
         if policy.timeout_sec is not None:
             return int(policy.timeout_sec)
-        return int(self.match.limits.default_turn_timeout_sec)
+        configured = int(self.match.limits.default_turn_timeout_sec)
+        if configured > 0:
+            return configured
+        # When default_turn_timeout_sec == 0 (unlimited for API / Human / RuleBot),
+        # keep a finite safety cap on external CLI / MCP seats so hung processes cannot stall the match forever.
+        if seats and any(s.adapter_type in (AdapterType.CLI, AdapterType.MCP) for s in seats):
+            return max(0, int(self.match.limits.external_turn_timeout_sec))
+        return 0
 
     def _schedule_turn_timer(self, expected_turn_seq: int, deadline_at: Any) -> None:
         self._cancel_timer()

@@ -7,6 +7,7 @@ import { EventFeed } from "../panels/Feeds";
 import { go, rememberSeatTokens, seatTokenFor } from "../router";
 import { GenericComposer, GenericStage } from "../stage/GenericStage";
 import { getStage } from "../stage/registry";
+import { armAudio, stopSpeech } from "../ui/audio";
 import { Avatar, Modal } from "../ui/kit";
 import { Btn, ConicFrame, spring } from "../ui/motion";
 import { PhaseClock } from "./MatchRoom";
@@ -39,6 +40,10 @@ export function SeatRoom({ matchId, seatId, token: urlToken }: { matchId: string
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feed.turnPacket?.private_role_card]);
+  useEffect(() => {
+    armAudio();
+    return () => stopSpeech();
+  }, []);
   useEffect(() => setErr(null), [feed.turnToken]);
 
   const clearSavedToken = () => {
@@ -239,6 +244,7 @@ export function SeatRoom({ matchId, seatId, token: urlToken }: { matchId: string
                 focusSeat={focus}
                 onFocusSeat={setFocus}
                 reveal={false}
+                live={!over}
               />
             </div>
           </div>

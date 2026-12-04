@@ -64,6 +64,12 @@ export interface SeatTag {
   tone: "danger" | "warn" | "info" | "live" | "vio" | "muted";
 }
 
+export interface BotArchetypeOption {
+  id: string;
+  label: string;
+  hint?: string;
+}
+
 export interface StagePlugin {
   gameId: string;
   /**
@@ -95,6 +101,8 @@ export interface StagePlugin {
    * when the manifest's config_schema actually declares it
    */
   setupDefaults?: Record<string, unknown>;
+  /** optional game-specific RuleBot personality/archetype choices shown on the setup page */
+  botArchetypes?: readonly BotArchetypeOption[];
   /** human labels for action_type / field names / enum values */
   labels?: { actions?: Record<string, string>; fields?: Record<string, string>; enums?: Record<string, string> };
   /** stage-specific hero accent for lobby cards */

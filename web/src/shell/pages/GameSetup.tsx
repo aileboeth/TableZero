@@ -1,17 +1,35 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useMemo, useState } from "react";
-import { api, errorText } from "../api/client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError, errorText } from "../api/client";
 import { useManifest } from "../api/hooks";
-import type { AdapterType, MatchSummary, SeatInfo, SeatPromptBundle } from "../api/types";
+import type { AdapterType, LineupPreset, LineupSeatTemplate, MatchSummary, SeatInfo, SeatPromptBundle } from "../api/types";
 import { ADAPTERS, BRAND_PRESETS, PALETTE, SEAT_NAMES, adapterMeta, botDelay, brandNameFromModel, isPlaceholderName, uniqueName, type BrandPreset } from "../constants";
 import { PromptsDialog } from "../panels/PromptsDialog";
 import { useVaultKeys } from "../panels/KeysDialog";
 import { go, rememberSeatTokens } from "../router";
-import { getStage } from "../stage/registry";
+import { getStage, type BotArchetypeOption } from "../stage/registry";
 import { Avatar, useToast } from "../ui/kit";
-import { ApiModelFields, rememberApiEndpoint, type ReasoningEffort } from "../ui/ApiModelFields";
-import { Btn, Cascade, CascadeItem, Odometer, Segmented, Toggle, spring } from "../ui/motion";
+import { ApiModelFields, rememberApiEndpoint, type ApiProvider, type ReasoningEffort } from "../ui/ApiModelFields";
+import { Btn, Cascade, CascadeItem, Chip, Odometer, Segmented, Toggle, spring } from "../ui/motion";
 import { SchemaForm } from "../ui/SchemaForm";
+
+const LINEUP_CACHE_KEY = "tz.lineups.cache.v1";
+const LAST_LINEUP_KEY = "tz.lastLineup.v1";
+
+const VALID_ADAPTERS: AdapterType[] = ["rule_bot", "api_hosted", "cli", "mcp", "human_web"];
+const VALID_PROVIDERS: ApiProvider[] = ["openai_compatible", "anthropic", "gemini"];
+const VALID_EFFORTS: ReasoningEffort[] = ["default", "none", "low", "medium", "high"];
+
+const MATCH_TIMEOUT_CHIPS: { value: number; label: string }[] = [
+  { value: 0, label: "不限" },
+  { value: 300, label: "5 分钟" },
+  { value: 600, label: "10 分钟" },
+];
+
+interface LastLineupRecord {
+  updated_at: string;
+  seats: LineupSeatTemplate[];
+}
 
 interface SeatDraft {
   key: number;
@@ -19,12 +37,15 @@ interface SeatDraft {
   avatar_color: string;
   adapter_type: AdapterType;
   model_label: string;
-  provider: "openai_compatible" | "anthropic" | "gemini";
+  provider: ApiProvider;
   model: string;
   base_url: string;
   key_ref: string;
   inline_key: string;
   reasoning_effort: ReasoningEffort;
+  total_turn_timeout_sec: number;
+  archetype: string;
+  voice_id: string | null;
   /** brand chip currently applied (visual only) */
   brand: string | null;
   /** name was set automatically → keep following the model as it is typed */
@@ -46,7 +67,214 @@ const draft = (i: number, t: AdapterType = "rule_bot"): SeatDraft => ({
   key_ref: "",
   inline_key: "",
   reasoning_effort: "default",
+  total_turn_timeout_sec: 0,
+  archetype: "",
+  voice_id: null,
 });
+
+/** Whitelist-only serializer: NEVER persists raw inline_key / api_key. */
+function draftToTemplate(s: SeatDraft): LineupSeatTemplate {
+  const out: LineupSeatTemplate = {
+    display_name: s.display_name.trim() || "无名",
+    avatar_color: s.avatar_color,
+    adapter_type: s.adapter_type,
+    brand: s.brand ?? null,
+  };
+  if (s.model_label.trim()) out.model_label = s.model_label.trim();
+  if (s.voice_id) out.voice_id = s.voice_id;
+  if (s.adapter_type === "rule_bot" && s.archetype.trim()) {
+    out.archetype = s.archetype.trim();
+  }
+  if (s.adapter_type === "api_hosted") {
+    out.provider = s.provider;
+    out.model = s.model.trim();
+    out.base_url = s.base_url.trim();
+    out.api_key_ref = s.key_ref.trim();
+    out.reasoning_effort = s.reasoning_effort ?? "default";
+    out.total_turn_timeout_sec =
+      typeof s.total_turn_timeout_sec === "number" && Number.isFinite(s.total_turn_timeout_sec) && s.total_turn_timeout_sec >= 0
+        ? s.total_turn_timeout_sec
+        : 0;
+  }
+  return out;
+}
+
+function sanitizeTemplateSeat(raw: unknown, idx: number): LineupSeatTemplate {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const adapter_type: AdapterType =
+    typeof r.adapter_type === "string" && VALID_ADAPTERS.includes(r.adapter_type as AdapterType)
+      ? (r.adapter_type as AdapterType)
+      : "rule_bot";
+  const out: LineupSeatTemplate = {
+    display_name: typeof r.display_name === "string" && r.display_name.trim() ? r.display_name.trim() : SEAT_NAMES[idx % SEAT_NAMES.length],
+    avatar_color: typeof r.avatar_color === "string" && r.avatar_color.trim() ? r.avatar_color.trim() : PALETTE[idx % PALETTE.length],
+    adapter_type,
+    brand: typeof r.brand === "string" && r.brand.trim() ? r.brand.trim() : null,
+  };
+  if (typeof r.model_label === "string" && r.model_label.trim()) out.model_label = r.model_label.trim();
+  if (typeof r.voice_id === "string" && r.voice_id.trim()) out.voice_id = r.voice_id.trim();
+  if (typeof r.provider === "string" && VALID_PROVIDERS.includes(r.provider as ApiProvider)) {
+    out.provider = r.provider as ApiProvider;
+  }
+  if (typeof r.model === "string") out.model = r.model.trim();
+  if (typeof r.base_url === "string") out.base_url = r.base_url.trim();
+  if (typeof r.api_key_ref === "string") out.api_key_ref = r.api_key_ref.trim();
+  if (typeof r.reasoning_effort === "string" && VALID_EFFORTS.includes(r.reasoning_effort as ReasoningEffort)) {
+    out.reasoning_effort = r.reasoning_effort as ReasoningEffort;
+  }
+  if (typeof r.proxy_mode === "string" && r.proxy_mode.trim()) out.proxy_mode = r.proxy_mode.trim();
+  if (typeof r.total_turn_timeout_sec === "number" && Number.isFinite(r.total_turn_timeout_sec) && r.total_turn_timeout_sec >= 0) {
+    out.total_turn_timeout_sec = r.total_turn_timeout_sec;
+  }
+  if (typeof r.archetype === "string" && r.archetype.trim()) {
+    out.archetype = r.archetype.trim().slice(0, 64);
+  }
+  return out;
+}
+
+function sanitizeLineupPreset(raw: unknown): LineupPreset | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.id === "string" ? r.id.trim() : "";
+  const name = typeof r.name === "string" ? r.name.trim() : "";
+  if (!id || !name || !Array.isArray(r.seats) || r.seats.length === 0) return null;
+  return {
+    id,
+    name,
+    description: typeof r.description === "string" ? r.description.trim() : "",
+    updated_at: typeof r.updated_at === "string" ? r.updated_at : undefined,
+    seats: r.seats.map((s, i) => sanitizeTemplateSeat(s, i)),
+  };
+}
+
+function templateToDraft(t: LineupSeatTemplate, idx: number): SeatDraft {
+  const adapter: AdapterType = VALID_ADAPTERS.includes(t.adapter_type) ? t.adapter_type : "rule_bot";
+  const provider: ApiProvider = t.provider && VALID_PROVIDERS.includes(t.provider) ? t.provider : "openai_compatible";
+  const effort: ReasoningEffort = t.reasoning_effort && VALID_EFFORTS.includes(t.reasoning_effort) ? t.reasoning_effort : "default";
+  const timeoutSec =
+    typeof t.total_turn_timeout_sec === "number" && Number.isFinite(t.total_turn_timeout_sec) && t.total_turn_timeout_sec >= 0
+      ? t.total_turn_timeout_sec
+      : 0;
+  return {
+    key: seatKey++,
+    display_name: (t.display_name ?? "").trim() || SEAT_NAMES[idx % SEAT_NAMES.length],
+    avatar_color: t.avatar_color || PALETTE[idx % PALETTE.length],
+    adapter_type: adapter,
+    model_label: t.model_label ?? "",
+    provider,
+    model: t.model ?? "",
+    base_url: t.base_url ?? "",
+    key_ref: t.api_key_ref ?? "",
+    inline_key: "",
+    reasoning_effort: effort,
+    total_turn_timeout_sec: timeoutSec,
+    archetype: (t.archetype ?? "").trim(),
+    voice_id: t.voice_id ?? null,
+    brand: t.brand ?? null,
+    autoName: false,
+  };
+}
+
+function loadCachedLineups(): LineupPreset[] {
+  try {
+    const raw = localStorage.getItem(LINEUP_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map(sanitizeLineupPreset).filter((x): x is LineupPreset => x !== null);
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedLineups(list: LineupPreset[]) {
+  try {
+    const clean = list.map(sanitizeLineupPreset).filter((x): x is LineupPreset => x !== null);
+    localStorage.setItem(LINEUP_CACHE_KEY, JSON.stringify(clean));
+  } catch {
+    /* ignore storage quota */
+  }
+}
+
+function loadLastLineup(): LastLineupRecord | null {
+  try {
+    const raw = localStorage.getItem(LAST_LINEUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.seats) || parsed.seats.length === 0) return null;
+    return {
+      updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : "",
+      seats: parsed.seats.map((s: unknown, i: number) => sanitizeTemplateSeat(s, i)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveLastLineup(seats: LineupSeatTemplate[]): LastLineupRecord {
+  const rec: LastLineupRecord = {
+    updated_at: new Date().toISOString(),
+    seats: seats.map((s, i) => sanitizeTemplateSeat(s, i)),
+  };
+  try {
+    localStorage.setItem(LAST_LINEUP_KEY, JSON.stringify(rec));
+  } catch {
+    /* ignore storage quota */
+  }
+  return rec;
+}
+
+/** "2026-12-04T09:31:00Z" → "12-04 17:31" (local time) */
+function fmtUpdated(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+const cardIconBtn: React.CSSProperties = {
+  width: 28,
+  flexShrink: 0,
+  border: 0,
+  borderLeft: "1px solid var(--line)",
+  background: "transparent",
+  color: "var(--tx-3)",
+  cursor: "pointer",
+  display: "grid",
+  placeItems: "center",
+  padding: 0,
+  transition: "width 0.15s, background 0.15s, color 0.15s",
+};
+
+function PencilIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M16.5 3.5l4 4L8 20H4v-4L16.5 3.5z" />
+    </svg>
+  );
+}
+
+function summarizeLineupSeats(seats: Pick<LineupSeatTemplate, "adapter_type">[]): string {
+  const counts: Record<AdapterType, number> = {
+    cli: 0,
+    api_hosted: 0,
+    mcp: 0,
+    human_web: 0,
+    rule_bot: 0,
+  };
+  for (const s of seats) counts[s.adapter_type] = (counts[s.adapter_type] ?? 0) + 1;
+  const order: { id: AdapterType; label: string }[] = [
+    { id: "cli", label: "CLI" },
+    { id: "api_hosted", label: "API" },
+    { id: "mcp", label: "MCP" },
+    { id: "human_web", label: "人类" },
+    { id: "rule_bot", label: "BOT" },
+  ];
+  return order
+    .filter((o) => counts[o.id] > 0)
+    .map((o) => `${counts[o.id]} ${o.label}`)
+    .join(" · ");
+}
 
 export function GameSetup({ gameId }: { gameId: string }) {
   const m = useManifest(gameId);
@@ -58,11 +286,49 @@ export function GameSetup({ gameId }: { gameId: string }) {
   const [seats, setSeats] = useState<SeatDraft[]>(() => Array.from({ length: 6 }, (_, i) => draft(i)));
   const [overrides, setOverrides] = useState<Record<string, unknown>>({});
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [timeout, setTimeoutSec] = useState(300);
+  const [timeout, setTimeoutSec] = useState(0);
   const [pace, setPace] = useState<"watch" | "fast">("watch");
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<{ match: MatchSummary; prompts: Record<string, SeatPromptBundle>; tokens: Record<string, string> } | null>(null);
+
+  // Lineup preset templates (server-persisted with localStorage cache fallback)
+  const [lineups, setLineups] = useState<LineupPreset[]>(() => loadCachedLineups());
+  const [lastLineup, setLastLineup] = useState<LastLineupRecord | null>(() => loadLastLineup());
+  const [activeLineupId, setActiveLineupId] = useState<string | null>(null);
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [tplName, setTplName] = useState("");
+  const [tplNote, setTplNote] = useState("");
+  const [savingTpl, setSavingTpl] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  // delete is two-step: the first click arms the button for a few seconds
+  const [confirmDelId, setConfirmDelId] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const renameCancelRef = useRef(false);
+  useEffect(() => {
+    if (!confirmDelId) return;
+    const t = setTimeout(() => setConfirmDelId(null), 3200);
+    return () => clearTimeout(t);
+  }, [confirmDelId]);
+
+  // Fetch server-persisted lineup templates on mount
+  useEffect(() => {
+    let alive = true;
+    api
+      .god<{ lineups: LineupPreset[] }>("GET", "/api/v1/god/lineups")
+      .then((res) => {
+        if (!alive) return;
+        const clean = (res.lineups ?? []).map(sanitizeLineupPreset).filter((x): x is LineupPreset => x !== null);
+        setLineups(clean);
+        saveCachedLineups(clean);
+      })
+      .catch(() => {
+        /* graceful fallback to tz.lineups.cache.v1 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // the game's recommended live defaults, limited to keys this manifest really declares
   const liveDefaults = (presetConfig: Record<string, unknown>) => {
@@ -86,7 +352,8 @@ export function GameSetup({ gameId }: { gameId: string }) {
   const config = useMemo(() => ({ ...(preset?.config ?? {}), ...overrides }), [preset, overrides]);
 
   /** model / label typed while the name is still a placeholder (or auto-set) → follow it */
-  const patchModel = (k: number, v: Partial<SeatDraft>) =>
+  const patchModel = (k: number, v: Partial<SeatDraft>) => {
+    setActiveLineupId(null);
     setSeats((cur) =>
       cur.map((s) => {
         if (s.key !== k) return s;
@@ -102,8 +369,10 @@ export function GameSetup({ gameId }: { gameId: string }) {
         return next;
       }),
     );
+  };
 
-  const applyBrand = (k: number, b: BrandPreset) =>
+  const applyBrand = (k: number, b: BrandPreset) => {
+    setActiveLineupId(null);
     setSeats((cur) =>
       cur.map((s) => {
         if (s.key !== k) return s;
@@ -122,13 +391,184 @@ export function GameSetup({ gameId }: { gameId: string }) {
         };
       }),
     );
+  };
 
   function resize(n: number) {
+    setActiveLineupId(null);
     setSeats((cur) => (n > cur.length ? [...cur, ...Array.from({ length: n - cur.length }, (_, i) => draft(cur.length + i))] : cur.slice(0, n)));
     const p = m?.presets.find((x) => x.recommended_players === n);
     if (p) setPresetId(p.id);
   }
-  const patch = (k: number, v: Partial<SeatDraft>) => setSeats((cur) => cur.map((s) => (s.key === k ? { ...s, ...v } : s)));
+  const patch = (k: number, v: Partial<SeatDraft>) => {
+    setActiveLineupId(null);
+    setSeats((cur) => cur.map((s) => (s.key === k ? { ...s, ...v } : s)));
+  };
+
+  const applyLineupSeats = (tplSeats: LineupSeatTemplate[], label: string, lineupId: string | null = null) => {
+    if (!tplSeats.length) return;
+    const prevCount = seats.length;
+    const minP = m?.min_players ?? 1;
+    const maxP = m?.max_players ?? Math.max(tplSeats.length, 16);
+    const targetCount = Math.min(maxP, Math.max(minP, tplSeats.length));
+
+    const nextSeats: SeatDraft[] = tplSeats.slice(0, targetCount).map((t, i) => templateToDraft(t, i));
+    while (nextSeats.length < targetCount) {
+      nextSeats.push(draft(nextSeats.length));
+    }
+
+    setSeats(nextSeats);
+    setActiveLineupId(lineupId);
+
+    if (m && targetCount !== prevCount) {
+      const matched = m.presets.find((x) => x.recommended_players === targetCount);
+      if (matched) {
+        setPresetId(matched.id);
+        setOverrides(liveDefaults(matched.config));
+      }
+    }
+
+    if (tplSeats.length > targetCount) {
+      toast(`已套用「${label}」（按本游戏上限截取前 ${targetCount} 座）`);
+    } else if (tplSeats.length < targetCount) {
+      toast(`已套用「${label}」（已补足至 ${targetCount} 座）`);
+    } else {
+      toast(`已套用「${label}」（${targetCount} 座）`);
+    }
+  };
+
+  const hasInlineKey = useMemo(() => seats.some((s) => s.adapter_type === "api_hosted" && s.inline_key.trim().length > 0), [seats]);
+  const existingByName = useMemo(() => {
+    const q = tplName.trim();
+    if (!q) return null;
+    return lineups.find((x) => x.name === q) ?? null;
+  }, [lineups, tplName]);
+
+  const saveLineupTemplate = async () => {
+    const name = tplName.trim();
+    if (!name) return;
+    setSavingTpl(true);
+    const seatTemplates = seats.map(draftToTemplate);
+    const desc = tplNote.trim();
+    const payload: { id?: string; name: string; description?: string; seats: LineupSeatTemplate[] } = {
+      name,
+      description: desc,
+      seats: seatTemplates,
+    };
+    if (existingByName && !existingByName.id.startsWith("local_")) {
+      payload.id = existingByName.id;
+    }
+
+    try {
+      const res = await api.god<{ lineup: LineupPreset }>("POST", "/api/v1/god/lineups", payload);
+      const saved = sanitizeLineupPreset(res.lineup);
+      if (saved) {
+        setLineups((cur) => {
+          const next = [saved, ...cur.filter((x) => x.id !== saved.id)];
+          saveCachedLineups(next);
+          return next;
+        });
+        setActiveLineupId(saved.id);
+      }
+      setTplName("");
+      setTplNote("");
+      setSaveOpen(false);
+      toast(`已保存方案模板「${name}」`);
+      if (hasInlineKey) {
+        toast("临时粘贴的 Key 不会写入模板，建议存入密钥库后绑定 key_ref");
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status !== 404) {
+        toast(errorText(e), "err");
+      } else {
+        const localSaved: LineupPreset = {
+          id: existingByName?.id ?? `local_${Date.now().toString(36)}`,
+          name,
+          description: desc,
+          updated_at: new Date().toISOString(),
+          seats: seatTemplates,
+        };
+        setLineups((cur) => {
+          const next = [localSaved, ...cur.filter((x) => x.id !== localSaved.id)];
+          saveCachedLineups(next);
+          return next;
+        });
+        setActiveLineupId(localSaved.id);
+        setTplName("");
+        setTplNote("");
+        setSaveOpen(false);
+        toast(`已缓存方案模板「${name}」（本地）`);
+        if (hasInlineKey) {
+          toast("临时粘贴的 Key 不会写入模板，建议存入密钥库后绑定 key_ref");
+        }
+      }
+    } finally {
+      setSavingTpl(false);
+    }
+  };
+
+  const renameLineupTemplate = async (lp: LineupPreset, rawName: string) => {
+    setRenaming(null);
+    const name = rawName.trim().slice(0, 60);
+    if (!name || name === lp.name) return;
+    if (lineups.some((x) => x.id !== lp.id && x.name === name)) {
+      toast(`已有名为「${name}」的方案，换个名字吧`, "err");
+      return;
+    }
+    const putLocal = (next: LineupPreset) =>
+      setLineups((cur) => {
+        const list = cur.map((x) => (x.id === next.id ? next : x));
+        saveCachedLineups(list);
+        return list;
+      });
+    if (lp.id.startsWith("local_")) {
+      putLocal({ ...lp, name, updated_at: new Date().toISOString() });
+      toast(`已改名为「${name}」`);
+      return;
+    }
+    try {
+      const res = await api.god<{ lineup: LineupPreset }>("POST", "/api/v1/god/lineups", {
+        id: lp.id,
+        name,
+        description: lp.description ?? "",
+        seats: lp.seats,
+      });
+      const saved = sanitizeLineupPreset(res.lineup);
+      if (saved) putLocal(saved);
+      toast(`已改名为「${name}」`);
+    } catch (e) {
+      toast(errorText(e), "err");
+    }
+  };
+
+  const deleteLineupTemplate = async (lp: LineupPreset) => {
+    setConfirmDelId(null);
+    setDeletingId(lp.id);
+    try {
+      if (!lp.id.startsWith("local_")) {
+        await api.god<{ deleted: boolean; id: string }>("DELETE", `/api/v1/god/lineups/${encodeURIComponent(lp.id)}`);
+      }
+      setLineups((cur) => {
+        const next = cur.filter((x) => x.id !== lp.id);
+        saveCachedLineups(next);
+        return next;
+      });
+      if (activeLineupId === lp.id) setActiveLineupId(null);
+      toast(`已删除方案「${lp.name}」`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        setLineups((cur) => {
+          const next = cur.filter((x) => x.id !== lp.id);
+          saveCachedLineups(next);
+          return next;
+        });
+        if (activeLineupId === lp.id) setActiveLineupId(null);
+      } else {
+        toast(errorText(e), "err");
+      }
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const external = seats.some((s) => s.adapter_type === "cli" || s.adapter_type === "mcp" || s.adapter_type === "human_web");
 
@@ -136,6 +576,9 @@ export function GameSetup({ gameId }: { gameId: string }) {
     if (!m) return;
     setBusy(true);
     try {
+      // Auto-remember last match lineup (zero raw keys)
+      setLastLineup(saveLastLineup(seats.map(draftToTemplate)));
+
       const body = {
         game_id: m.game_id,
         title: title.trim() || `${m.name} · ${preset?.name ?? seats.length + " 人局"}`,
@@ -144,15 +587,33 @@ export function GameSetup({ gameId }: { gameId: string }) {
         auto_start: !external,
         seats: seats.map((s) => {
           const adapter_config: Record<string, unknown> = {};
-          if (s.adapter_type === "rule_bot" && pace === "watch") adapter_config.think_delay_ms = botDelay();
+          if (s.adapter_type === "rule_bot") {
+            if (pace === "watch") adapter_config.think_delay_ms = botDelay();
+            const arch = s.archetype.trim();
+            if (arch && (!stage?.botArchetypes || stage.botArchetypes.some((a) => a.id === arch))) {
+              adapter_config.archetype = arch;
+            }
+          }
           if (s.adapter_type === "api_hosted") {
+            const seatTimeout =
+              typeof s.total_turn_timeout_sec === "number" && Number.isFinite(s.total_turn_timeout_sec) && s.total_turn_timeout_sec >= 0
+                ? s.total_turn_timeout_sec
+                : 0;
             adapter_config.provider = s.provider;
             if (s.model) adapter_config.model = s.model;
             if (s.base_url) adapter_config.base_url = s.base_url;
             if (s.key_ref) adapter_config.api_key_ref = s.key_ref;
             if (s.inline_key) adapter_config.inline_api_key = s.inline_key;
             if (s.reasoning_effort && s.reasoning_effort !== "default") adapter_config.reasoning_effort = s.reasoning_effort;
-            rememberApiEndpoint({ provider: s.provider, base_url: s.base_url, key_ref: s.key_ref });
+            adapter_config.total_turn_timeout_sec = seatTimeout;
+            rememberApiEndpoint({
+              provider: s.provider,
+              base_url: s.base_url,
+              key_ref: s.key_ref,
+              model: s.model,
+              reasoning_effort: s.reasoning_effort,
+              total_turn_timeout_sec: seatTimeout,
+            });
           }
           return {
             display_name: s.display_name || "无名",
@@ -302,10 +763,30 @@ export function GameSetup({ gameId }: { gameId: string }) {
                   )}
                 </Block>
 
-                <Block title="单步超时" note="0 = 无限等待（慢思考模型友好）">
-                  <div className="row" style={{ gap: 14 }}>
-                    <input className="range" type="range" min={0} max={900} step={30} value={timeout} onChange={(e) => setTimeoutSec(+e.target.value)} />
-                    <Odometer value={timeout} size={20} suffix="秒" style={{ minWidth: 70 }} />
+                <Block title="单步超时" note="不限仅对 API / 真人生效（断流由适配器守护）；CLI / MCP 兜底 5 分钟防卡死">
+                  <div className="col" style={{ gap: 10 }}>
+                    <div className="row wrap" style={{ gap: 6 }}>
+                      {MATCH_TIMEOUT_CHIPS.map((opt) => (
+                        <Chip
+                          key={opt.value}
+                          active={timeout === opt.value}
+                          layoutGroup="match-timeout"
+                          onClick={() => setTimeoutSec(opt.value)}
+                        >
+                          {opt.label}
+                        </Chip>
+                      ))}
+                    </div>
+                    <div className="row" style={{ gap: 14 }}>
+                      <input className="range" type="range" min={0} max={900} step={30} value={timeout} onChange={(e) => setTimeoutSec(+e.target.value)} />
+                      {timeout === 0 ? (
+                        <span className="pill live" style={{ minWidth: 70, justifyContent: "center" }}>
+                          不限
+                        </span>
+                      ) : (
+                        <Odometer value={timeout} size={20} suffix="秒" style={{ minWidth: 70 }} />
+                      )}
+                    </div>
                   </div>
                 </Block>
 
@@ -322,8 +803,263 @@ export function GameSetup({ gameId }: { gameId: string }) {
                 </Block>
               </div>
 
-              {/* right: seats */}
-              <div className="col" style={{ gap: 14 }}>
+              {/* right: lineup presets & seats */}
+              <div className="col" style={{ gap: 18 }}>
+                <Block
+                  title="阵容方案模板"
+                  note="保存整桌 URL、模型与密钥绑定"
+                  right={
+                    <div className="row" style={{ gap: 6 }}>
+                      {lastLineup && lastLineup.seats.length > 0 && (
+                        <Btn
+                          size="xs"
+                          onClick={() => applyLineupSeats(lastLineup.seats, "上次阵容", null)}
+                          title={`一键恢复上次开局阵容（${lastLineup.seats.length} 座 · ${summarizeLineupSeats(lastLineup.seats)}）`}
+                        >
+                          载入上次阵容
+                        </Btn>
+                      )}
+                      <Btn
+                        size="xs"
+                        variant={saveOpen ? "primary" : "default"}
+                        onClick={() => setSaveOpen((v) => !v)}
+                      >
+                        {saveOpen ? "收起" : "＋ 存为方案模板"}
+                      </Btn>
+                    </div>
+                  }
+                >
+                  <div
+                    className="panel col"
+                    style={{
+                      padding: 12,
+                      borderRadius: 16,
+                      background: "var(--surface-2)",
+                      gap: 10,
+                    }}
+                  >
+                    <AnimatePresence initial={false}>
+                      {saveOpen && (
+                        <motion.div
+                          key="save-bar"
+                          initial={{ height: 0, opacity: 0 }}
+                          animate={{ height: "auto", opacity: 1 }}
+                          exit={{ height: 0, opacity: 0 }}
+                          transition={spring.fluid}
+                          style={{ overflow: "hidden" }}
+                        >
+                          <div
+                            className="col"
+                            style={{
+                              gap: 8,
+                              padding: 10,
+                              borderRadius: 12,
+                              background: "var(--bg-0)",
+                              border: "1px solid var(--line)",
+                            }}
+                          >
+                            <div className="row" style={{ gap: 8 }}>
+                              <input
+                                className="input"
+                                style={{ flex: 1.1, padding: "7px 10px", fontSize: 13 }}
+                                maxLength={60}
+                                value={tplName}
+                                onChange={(e) => setTplName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && tplName.trim() && !savingTpl) {
+                                    e.preventDefault();
+                                    void saveLineupTemplate();
+                                  }
+                                }}
+                                placeholder="方案名称，如：六巨头混战"
+                                autoFocus
+                              />
+                              <input
+                                className="input"
+                                style={{ flex: 1, padding: "7px 10px", fontSize: 13 }}
+                                maxLength={200}
+                                value={tplNote}
+                                onChange={(e) => setTplNote(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && tplName.trim() && !savingTpl) {
+                                    e.preventDefault();
+                                    void saveLineupTemplate();
+                                  }
+                                }}
+                                placeholder="备注（可选）"
+                              />
+                              <Btn
+                                size="sm"
+                                variant="primary"
+                                disabled={!tplName.trim() || savingTpl}
+                                onClick={() => void saveLineupTemplate()}
+                                style={{ flexShrink: 0 }}
+                              >
+                                {savingTpl ? "保存中…" : existingByName ? "覆盖保存" : "保存模板"}
+                              </Btn>
+                            </div>
+                            <div className="row wrap between" style={{ gap: 6, fontSize: 11.5 }}>
+                              {existingByName ? (
+                                <span style={{ color: "var(--warn)" }}>
+                                  已有同名方案「{existingByName.name}」（{existingByName.seats.length} 座
+                                  {existingByName.updated_at ? ` · ${fmtUpdated(existingByName.updated_at)} 保存` : ""}），保存会用当前{" "}
+                                  {seats.length} 座覆盖它
+                                </span>
+                              ) : (
+                                <span className="muted">
+                                  将保存当前 {seats.length} 座（{summarizeLineupSeats(seats)}）的 URL、模型、思考强度与超时设置
+                                </span>
+                              )}
+                              {hasInlineKey && (
+                                <span style={{ color: "var(--accent-deep)" }}>
+                                  临时粘贴的 Key 不会写入模板，建议存入密钥库后绑定 key_ref
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+
+                    {lineups.length > 0 ? (
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))", gap: 8 }}>
+                        {lineups.map((lp) => {
+                          const active = activeLineupId === lp.id;
+                          const summary = summarizeLineupSeats(lp.seats);
+                          const armed = confirmDelId === lp.id;
+                          const isRenaming = renaming?.id === lp.id;
+                          return (
+                            <div
+                              key={lp.id}
+                              style={{
+                                display: "flex",
+                                alignItems: "stretch",
+                                borderRadius: 10,
+                                border: `1px solid ${armed ? "#ecd0c9" : active ? "var(--accent)" : "var(--line)"}`,
+                                background: active ? "#fbf3ee" : "#ffffff",
+                                overflow: "hidden",
+                                transition: "border-color 0.15s, background 0.15s",
+                              }}
+                            >
+                              {isRenaming ? (
+                                <div style={{ flex: 1, minWidth: 0, padding: "7px 8px", display: "flex", alignItems: "center" }}>
+                                  <input
+                                    className="input"
+                                    autoFocus
+                                    maxLength={60}
+                                    value={renaming.name}
+                                    onChange={(e) => setRenaming({ id: lp.id, name: e.target.value })}
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    onKeyDown={(e) => {
+                                      // Enter commits through blur, so a rename is sent exactly once
+                                      if (e.key === "Enter") e.currentTarget.blur();
+                                      if (e.key === "Escape") {
+                                        renameCancelRef.current = true;
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      if (renameCancelRef.current) {
+                                        renameCancelRef.current = false;
+                                        setRenaming(null);
+                                        return;
+                                      }
+                                      void renameLineupTemplate(lp, renaming.name);
+                                    }}
+                                    aria-label={`重命名方案 ${lp.name}`}
+                                    style={{ padding: "5px 8px", fontSize: 12.5 }}
+                                  />
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => applyLineupSeats(lp.seats, lp.name, lp.id)}
+                                  title={`一键套用「${lp.name}」：${lp.seats.length} 座（${summary}）${lp.description ? ` — ${lp.description}` : ""}${lp.updated_at ? `\n${fmtUpdated(lp.updated_at)} 保存` : ""}`}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    border: 0,
+                                    background: "transparent",
+                                    textAlign: "left",
+                                    padding: "8px 10px",
+                                    cursor: "pointer",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 3,
+                                  }}
+                                >
+                                  <div className="row" style={{ gap: 6, width: "100%" }}>
+                                    <span className="ellipsis" style={{ fontWeight: 600, fontSize: 13, color: "var(--tx-0)" }}>
+                                      {lp.name}
+                                    </span>
+                                    {active && (
+                                      <span style={{ fontSize: 10.5, color: "var(--accent-deep)", fontWeight: 600, flexShrink: 0 }}>
+                                        使用中
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="row" style={{ gap: 6, width: "100%" }}>
+                                    <span className="row" style={{ gap: 2.5, flexShrink: 0 }}>
+                                      {lp.seats.slice(0, 8).map((s, idx) => (
+                                        <i key={idx} className="dot" style={{ color: s.avatar_color, width: 6, height: 6 }} />
+                                      ))}
+                                    </span>
+                                    <span className="muted ellipsis num" style={{ fontSize: 11.5 }}>
+                                      {lp.seats.length} 座 · {summary}
+                                    </span>
+                                  </div>
+                                  {lp.description && (
+                                    <div className="ellipsis" style={{ fontSize: 11, color: "var(--tx-3)", width: "100%" }}>
+                                      {lp.description}
+                                    </div>
+                                  )}
+                                </button>
+                              )}
+                              {!isRenaming && !armed && (
+                                <button
+                                  type="button"
+                                  onClick={() => setRenaming({ id: lp.id, name: lp.name })}
+                                  aria-label={`重命名方案 ${lp.name}`}
+                                  title="重命名"
+                                  style={cardIconBtn}
+                                >
+                                  <PencilIcon />
+                                </button>
+                              )}
+                              {!isRenaming && (
+                                <button
+                                  type="button"
+                                  disabled={deletingId === lp.id}
+                                  onClick={() => (armed ? void deleteLineupTemplate(lp) : setConfirmDelId(lp.id))}
+                                  aria-label={armed ? `确认删除方案 ${lp.name}` : `删除方案 ${lp.name}`}
+                                  title={armed ? "再点一次确认删除" : "删除方案模板"}
+                                  style={{
+                                    ...cardIconBtn,
+                                    width: armed ? 44 : 28,
+                                    color: armed ? "var(--danger)" : "var(--tx-3)",
+                                    background: armed ? "#fbf1ee" : "transparent",
+                                    fontSize: armed ? 11.5 : 14,
+                                    fontWeight: armed ? 600 : 400,
+                                    cursor: deletingId === lp.id ? "not-allowed" : "pointer",
+                                  }}
+                                >
+                                  {armed ? "删除" : "×"}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      !saveOpen && (
+                        <div className="muted" style={{ fontSize: 12.5, padding: "4px 2px", lineHeight: 1.55 }}>
+                          暂无已保存方案。配好下方座位后点击右上角「存为方案模板」，下次开局即可一键套用所有 URL、模型与密钥绑定。
+                        </div>
+                      )
+                    )}
+                  </div>
+                </Block>
+
                 <Block
                   title="座位编排"
                   note="混坐：Bot / API / CLI / MCP / 真人"
@@ -350,7 +1086,15 @@ export function GameSetup({ gameId }: { gameId: string }) {
                           exit={{ opacity: 0, x: 30, transition: { duration: 0.16 } }}
                           transition={spring.cascade}
                         >
-                          <SeatEditor s={s} index={i} patch={(v) => patch(s.key, v)} patchModel={(v) => patchModel(s.key, v)} onBrand={(b) => applyBrand(s.key, b)} vaultKeys={keys.map((k) => k.key_ref)} />
+                          <SeatEditor
+                            s={s}
+                            index={i}
+                            patch={(v) => patch(s.key, v)}
+                            patchModel={(v) => patchModel(s.key, v)}
+                            onBrand={(b) => applyBrand(s.key, b)}
+                            vaultKeys={keys.map((k) => k.key_ref)}
+                            botArchetypes={stage?.botArchetypes}
+                          />
                         </motion.div>
                       ))}
                     </AnimatePresence>
@@ -447,6 +1191,7 @@ function SeatEditor({
   patchModel,
   onBrand,
   vaultKeys,
+  botArchetypes,
 }: {
   s: SeatDraft;
   index: number;
@@ -454,8 +1199,10 @@ function SeatEditor({
   patchModel: (v: Partial<SeatDraft>) => void;
   onBrand: (b: BrandPreset) => void;
   vaultKeys: string[];
+  botArchetypes?: readonly BotArchetypeOption[];
 }) {
   const brand = BRAND_PRESETS.find((b) => b.id === s.brand);
+  const selectedArchetype = botArchetypes?.find((a) => a.id === s.archetype) ?? null;
   return (
     <motion.div layout className="panel" style={{ padding: 12, borderRadius: 18 }} transition={spring.fluid}>
       <div className="row" style={{ gap: 10 }}>
@@ -513,6 +1260,34 @@ function SeatEditor({
         })}
       </div>
       <AnimatePresence initial={false} mode="popLayout">
+        {s.adapter_type === "rule_bot" && botArchetypes && botArchetypes.length > 0 && (
+          <motion.div key="bot-arch" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={spring.fluid} style={{ overflow: "hidden" }}>
+            <div className="row wrap" style={{ gap: 8, paddingTop: 10, alignItems: "center" }}>
+              <span className="muted" style={{ fontSize: 12, flexShrink: 0 }}>
+                博弈人格
+              </span>
+              <select
+                className="select"
+                style={{ width: 170, padding: "5px 9px", fontSize: 12.5 }}
+                value={selectedArchetype ? selectedArchetype.id : ""}
+                onChange={(e) => patch({ archetype: e.target.value })}
+                aria-label={`座位 #${index + 1} 博弈人格`}
+              >
+                <option value="">自动匹配（反差配对）</option>
+                {botArchetypes.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label}
+                  </option>
+                ))}
+              </select>
+              {selectedArchetype?.hint && (
+                <span className="muted ellipsis" style={{ fontSize: 11.5, flex: 1, minWidth: 140 }}>
+                  {selectedArchetype.hint}
+                </span>
+              )}
+            </div>
+          </motion.div>
+        )}
         {s.adapter_type === "api_hosted" && (
           <motion.div key="api" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={spring.fluid} style={{ overflow: "hidden" }}>
             <ApiModelFields
@@ -524,6 +1299,7 @@ function SeatEditor({
                 key_ref: s.key_ref,
                 inline_key: s.inline_key,
                 reasoning_effort: s.reasoning_effort,
+                total_turn_timeout_sec: s.total_turn_timeout_sec,
               }}
               vaultKeys={vaultKeys}
               modelHint={brand?.model_hint}

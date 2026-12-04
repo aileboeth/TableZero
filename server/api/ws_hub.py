@@ -17,6 +17,7 @@ Endpoint:
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -27,8 +28,10 @@ from server.core.models import (
     DomainEvent,
     GameOutcome,
     MatchStatus,
+    PendingVisibility,
     PhaseState,
     SeatPresenceSnapshot,
+    SeatPresenceState,
     ThinkingProgressEvent,
     TurnPacket,
     WsFrameType,
@@ -37,6 +40,22 @@ from server.core.models import (
 from server.core.visibility import VisibilityFilter
 
 logger = logging.getLogger(__name__)
+
+_HIDDEN_PHASE_ID = "hidden_phase"
+_HIDDEN_PHASE_LABEL = "暗夜/隐蔽阶段（请等待）"
+_HIDDEN_MASKED_STATES: frozenset[SeatPresenceState] = frozenset(
+    {
+        SeatPresenceState.WAITING_ACTION,
+        SeatPresenceState.THINKING,
+        SeatPresenceState.SUBMITTED,
+    }
+)
+
+
+def _is_hidden_visibility(pending_visibility: PendingVisibility | str | None) -> bool:
+    if isinstance(pending_visibility, PendingVisibility):
+        return pending_visibility == PendingVisibility.HIDDEN
+    return str(pending_visibility or "").lower() == PendingVisibility.HIDDEN.value
 
 
 @dataclass(eq=False)
@@ -192,12 +211,14 @@ class WsHub:
         seat_packets: dict[str, TurnPacket] | None = None,
         seat_views: dict[str, dict[str, Any]] | None = None,
         event_seq: int | None = None,
+        pending_visibility: PendingVisibility | str = PendingVisibility.SUBMITTED_STATUS_ONLY,
     ) -> None:
         clients = list(self._clients.get(match_id, ()))
         if not clients:
             return
         packets = seat_packets or {}
         sviews = seat_views or {}
+        is_hidden = _is_hidden_visibility(pending_visibility)
         tasks = []
         for client in clients:
             if client.role == "god":
@@ -216,16 +237,28 @@ class WsHub:
                 frame = self._build_frame(WsFrameType.TURN_OPENED, match_id, data, seq=event_seq)
                 tasks.append(self.send_to_client(client, frame))
             elif client.seat_id is not None:
+                is_expected = client.seat_id in expected_seats
                 pkt = packets.get(client.seat_id)
+                seat_expected = (
+                    ([client.seat_id] if is_expected else [])
+                    if is_hidden
+                    else expected_seats
+                )
+                seat_phase_id = (
+                    phase_id if (not is_hidden or is_expected) else _HIDDEN_PHASE_ID
+                )
+                seat_phase_label = (
+                    phase_label if (not is_hidden or is_expected) else _HIDDEN_PHASE_LABEL
+                )
                 seat_data: dict[str, Any] = {
                     "round_no": round_no,
-                    "phase_id": phase_id,
-                    "phase_label": phase_label,
+                    "phase_id": seat_phase_id,
+                    "phase_label": seat_phase_label,
                     "turn_seq": turn_seq,
                     "window_id": window_id,
-                    "expected_seats": expected_seats,
+                    "expected_seats": seat_expected,
                     "turn_policy_mode": turn_policy_mode,
-                    "is_your_turn": client.seat_id in expected_seats,
+                    "is_your_turn": is_expected,
                     "deadline_at": deadline_at,
                 }
                 if pkt is not None:
@@ -248,6 +281,7 @@ class WsHub:
         *,
         submitted_seats: list[str] | None = None,
         god_pending_action: dict[str, Any] | None = None,
+        hide_active_from_seats: bool = False,
     ) -> None:
         clients = list(self._clients.get(match_id, ()))
         if not clients:
@@ -283,10 +317,50 @@ class WsHub:
 
         god_frame = self._build_frame(WsFrameType.SEAT_PRESENCE, match_id, god_payload)
         seat_frame = self._build_frame(WsFrameType.SEAT_PRESENCE, match_id, seat_payload)
-        tasks = [
-            self.send_to_client(c, god_frame if c.role == "god" else seat_frame)
-            for c in clients
-        ]
+
+        hidden_other_frame: dict[str, Any] | None = None
+        if hide_active_from_seats:
+            masked_state = (
+                SeatPresenceState.READY
+                if presence.state in _HIDDEN_MASKED_STATES
+                else presence.state
+            )
+            hidden_other_payload: dict[str, Any] = {
+                "seat_id": presence.seat_id,
+                "presence_state": masked_state.value,
+                "state": masked_state.value,
+                "adapter_type": presence.adapter_type.value,
+                "thinking_since_ms": None,
+                "last_heartbeat_ms": presence.last_heartbeat_ms,
+            }
+            hidden_other_frame = self._build_frame(
+                WsFrameType.SEAT_PRESENCE,
+                match_id,
+                hidden_other_payload,
+            )
+
+        tasks = []
+        for c in clients:
+            if c.role == "god":
+                tasks.append(self.send_to_client(c, god_frame))
+            elif hide_active_from_seats:
+                if c.seat_id == presence.seat_id:
+                    own_payload = dict(seat_payload)
+                    if submitted_seats is not None:
+                        own_payload["submitted_seats"] = (
+                            [c.seat_id] if c.seat_id in submitted_seats else []
+                        )
+                    own_frame = self._build_frame(
+                        WsFrameType.SEAT_PRESENCE,
+                        match_id,
+                        own_payload,
+                    )
+                    tasks.append(self.send_to_client(c, own_frame))
+                else:
+                    assert hidden_other_frame is not None
+                    tasks.append(self.send_to_client(c, hidden_other_frame))
+            else:
+                tasks.append(self.send_to_client(c, seat_frame))
         await asyncio.gather(*tasks)
 
     async def broadcast_thinking_progress(
@@ -327,6 +401,10 @@ class WsHub:
             if current_phase is not None
             else None
         )
+        is_hidden = (
+            current_phase is not None
+            and current_phase.policy.pending_visibility == PendingVisibility.HIDDEN
+        )
         base_payload: dict[str, Any] = {
             "status": status.value,
             "reason": reason,
@@ -340,8 +418,30 @@ class WsHub:
         tasks = []
         for client in clients:
             payload = dict(base_payload)
-            if client.role == "god" and god_view is not None:
-                payload["view"] = god_view
+            if client.role == "god":
+                if god_view is not None:
+                    payload["view"] = god_view
+            elif is_hidden and current_phase is not None and phase_dict is not None:
+                is_expected = bool(
+                    client.seat_id and client.seat_id in current_phase.policy.expected_seats
+                )
+                is_submitted = bool(
+                    client.seat_id and client.seat_id in current_phase.submitted_seats
+                )
+                seat_phase = copy.deepcopy(phase_dict)
+                if isinstance(seat_phase.get("policy"), dict):
+                    seat_phase["policy"]["expected_seats"] = (
+                        [client.seat_id] if (is_expected and client.seat_id) else []
+                    )
+                seat_phase["submitted_seats"] = (
+                    [client.seat_id] if (is_submitted and client.seat_id) else []
+                )
+                is_turn = status == MatchStatus.RUNNING and is_expected and not is_submitted
+                if not is_turn:
+                    seat_phase["phase_id"] = _HIDDEN_PHASE_ID
+                    seat_phase["phase_label"] = _HIDDEN_PHASE_LABEL
+                    payload["phase_id"] = _HIDDEN_PHASE_ID
+                payload["current_phase"] = seat_phase
             frame = self._build_frame(
                 WsFrameType.MATCH_STATE_CHANGED,
                 match_id,

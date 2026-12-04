@@ -7,8 +7,8 @@ Supports three native streaming drivers over `httpx.AsyncClient` (`stream=True`)
 
 Key guarantees (02-seat-and-protocol.md sections 3 & 4):
 - Isolated `proxy_mode` ("system" | "custom" | "direct"), auto-direct on loopback.
-- Slow-thinker timeouts: ttft=120s, stream_idle=60s (refreshed on reasoning &
-  content tokens), total_turn=240s (0 = unlimited).
+- Slow-thinker timeouts: ttft=150s, stream_idle=90s (refreshed on reasoning &
+  content tokens), total_turn=0 (unlimited while streaming; >0 enforced cleanly).
 - 500ms throttled `seat.thinking_progress` telemetry (never leaks partial text).
 - Per-(provider, base_url) concurrency semaphores + jittered backoff on 429/5xx.
 - L0 (static rules + private role card) + L1 (append-only delta) + L2 (plugin
@@ -422,10 +422,10 @@ class ApiSeatProfile(BaseModel):
     max_tokens: int = 2048
     reasoning_effort: Literal["default", "none", "low", "medium", "high"] = "default"
 
-    # Slow-thinker timeouts (0 = unlimited for total_turn_timeout_sec)
-    ttft_timeout_sec: float = 120.0
-    stream_idle_timeout_sec: float = 60.0
-    total_turn_timeout_sec: float = 240.0
+    # Slow-thinker timeouts (0 = unlimited for total_turn_timeout_sec while tokens keep streaming)
+    ttft_timeout_sec: float = 150.0
+    stream_idle_timeout_sec: float = 90.0
+    total_turn_timeout_sec: float = 0.0
 
     max_retries: int = 3
     max_repair_attempts: int = 2
@@ -1016,7 +1016,7 @@ class ApiHostedSeatAdapter:
         kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(
                 connect=30.0,
-                read=max(self.profile.ttft_timeout_sec, self.profile.stream_idle_timeout_sec) + 10.0,
+                read=max(self.profile.ttft_timeout_sec, self.profile.stream_idle_timeout_sec) + 15.0,
                 write=30.0,
                 pool=30.0,
             ),
@@ -1417,26 +1417,51 @@ class ApiHostedSeatAdapter:
                         total_limit = self.profile.total_turn_timeout_sec
                         remaining_total = (total_limit - elapsed) if total_limit > 0 else None
                         if remaining_total is not None and remaining_total <= 0:
+                            limit_label = (
+                                f"{total_limit:.0f}"
+                                if total_limit >= 1.0 and float(total_limit).is_integer()
+                                else f"{total_limit:.1f}"
+                            )
                             raise UpstreamTimeoutError(
-                                f"Exceeded total_turn_timeout_sec ({total_limit}s) on {self.profile.model}."
+                                f"Exceeded total_turn_timeout_sec ({limit_label}s) on {self.profile.model}."
                             )
 
-                        step_timeout = (
+                        base_step_timeout = (
                             self.profile.stream_idle_timeout_sec
                             if first_token_seen
                             else self.profile.ttft_timeout_sec
                         )
-                        if remaining_total is not None:
-                            step_timeout = min(step_timeout, remaining_total)
+                        capped_by_total = (
+                            remaining_total is not None and remaining_total <= base_step_timeout
+                        )
+                        step_timeout = (
+                            remaining_total
+                            if capped_by_total and remaining_total is not None
+                            else base_step_timeout
+                        )
 
                         try:
-                            raw_line = await asyncio.wait_for(line_iter.__anext__(), timeout=max(0.05, step_timeout))
+                            raw_line = await asyncio.wait_for(
+                                line_iter.__anext__(),
+                                timeout=max(0.05, step_timeout),
+                            )
                         except StopAsyncIteration:
                             break
                         except asyncio.TimeoutError:
+                            if capped_by_total or (
+                                total_limit > 0 and (time.monotonic() - start_mono) >= total_limit
+                            ):
+                                limit_label = (
+                                    f"{total_limit:.0f}"
+                                    if total_limit >= 1.0 and float(total_limit).is_integer()
+                                    else f"{total_limit:.1f}"
+                                )
+                                raise UpstreamTimeoutError(
+                                    f"Exceeded total_turn_timeout_sec ({limit_label}s) on {self.profile.model}."
+                                ) from None
                             phase_name = "stream_idle_timeout_sec" if first_token_seen else "ttft_timeout_sec"
                             raise UpstreamTimeoutError(
-                                f"Upstream {phase_name} ({step_timeout:.1f}s) exceeded on {self.profile.model}."
+                                f"Upstream {phase_name} ({base_step_timeout:.1f}s) exceeded on {self.profile.model}."
                             ) from None
 
                         line = raw_line.strip()

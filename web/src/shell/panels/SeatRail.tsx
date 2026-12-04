@@ -29,81 +29,119 @@ export function SeatRail({
 }) {
   const now = useNow(500);
   const speakingSeat = useSpeakingSeat();
+  const hideOtherActivity =
+    viewer !== "god" && feed.match?.current_phase?.policy?.pending_visibility === "hidden";
   return (
-    <div className="col" style={{ gap: 8 }}>
+    <div className="col" style={{ gap: 7 }}>
       {seats.map((s) => {
+        const maskThisSeat = hideOtherActivity && s.seat_id !== viewer;
         const pr = feed.presences[s.seat_id];
-        const state = pr?.state ?? s.presence_state;
+        const rawState = pr?.state ?? s.presence_state;
+        const state =
+          maskThisSeat && (rawState === "thinking" || rawState === "waiting_action" || rawState === "submitted")
+            ? "ready"
+            : rawState;
         const meta = PRESENCE[state] ?? PRESENCE.ready;
         const out = plugin?.seatOut?.(view, s.seat_id) || state === "eliminated";
-        const expected = feed.turn?.expected_seats.includes(s.seat_id);
-        const submitted = feed.submitted.includes(s.seat_id);
-        const prog = feed.progress[s.seat_id];
+        const expected = maskThisSeat ? false : feed.turn?.expected_seats.includes(s.seat_id);
+        const submitted = maskThisSeat ? false : feed.submitted.includes(s.seat_id);
+        const prog = maskThisSeat || viewer !== "god" ? undefined : feed.progress[s.seat_id];
         const stats = feed.seatStats[s.seat_id] ?? s.stats;
-        const since = pr?.thinking_since_ms ?? (expected && !submitted ? feed.turn?.opened_at_ms : null);
+        const since = maskThisSeat ? null : (pr?.thinking_since_ms ?? (expected && !submitted ? feed.turn?.opened_at_ms : null));
         const busy = state === "thinking" || state === "waiting_action";
         // prefer the server's own stopwatch (keeps ticking between frames), else our clock
-        const elapsed = !busy ? null : prog ? prog.elapsed_sec + Math.max(0, now - prog.at_ms) / 1000 : since ? Math.max(0, now - since) / 1000 : null;
-        const tps = prog?.estimated_tps ?? pr?.estimated_tps ?? null;
+        const elapsed = !busy
+          ? null
+          : prog
+            ? prog.elapsed_sec + Math.max(0, now - prog.at_ms) / 1000
+            : since
+              ? Math.max(0, now - since) / 1000
+              : null;
         const isSpeaking = speakingSeat === s.seat_id;
         const tags = plugin?.seatTags?.(view, s.seat_id, viewer) ?? [];
         const facts = plugin?.seatMeta?.(view, s.seat_id, viewer) ?? [];
         const isFocus = focus === s.seat_id;
+
+        // Keep at most ONE primary role/status badge on the header line; fold extras into the single meta line.
+        const primaryTag = tags[0] ?? null;
+        const extraTagLabels = tags.slice(1).map((t) => t.label);
+
+        // Concise status text: e.g. "思考中 18s" when active
+        const statusText = busy
+          ? elapsed != null
+            ? `${meta.label} ${fmtDuration(elapsed)}`
+            : meta.label
+          : expected && !submitted
+            ? "待交"
+            : meta.label;
+        const statusColor = busy
+          ? meta.color
+          : expected && !submitted
+            ? "var(--warn)"
+            : state === "disconnected" || state === "submitted"
+              ? meta.color
+              : "var(--tx-2)";
+
+        // Build at most ONE crisp muted metadata line (stream telemetry when thinking, else secondary tags & facts)
+        const streamChars = prog?.stream_chars ?? pr?.stream_chars ?? 0;
+        const streamStage = prog?.stage ?? pr?.stream_stage;
+        const metaParts: string[] = [];
+        if (state === "thinking" && streamStage && streamStage !== "idle") {
+          const stLabel = STREAM_STAGE[streamStage] ?? streamStage;
+          metaParts.push(streamChars > 0 ? `${stLabel} ${fmtTokens(streamChars)}字` : stLabel);
+        }
+        for (const l of extraTagLabels) metaParts.push(l);
+        for (const f of facts) if (f.trim()) metaParts.push(f.trim());
+        const metaLine = metaParts.join(" · ");
+
+        const modelCaption = s.model_label || adapterMeta(s.adapter_type).short;
+        const statsTip =
+          stats && (stats.est_prompt_tokens > 0 || stats.est_cost_usd > 0)
+            ? `输入 ${fmtTokens(stats.est_prompt_tokens)} · 输出 ${fmtTokens(stats.est_completion_tokens)} · 花费 $${stats.est_cost_usd.toFixed(3)}`
+            : undefined;
+
         return (
           <motion.div
             key={s.seat_id}
-            layout
+            layout="position"
             transition={spring.fluid}
             onClick={() => onFocus(isFocus ? null : s.seat_id)}
             className="panel"
+            title={statsTip}
             style={{
-              padding: "10px 12px",
-              borderRadius: 18,
+              padding: "9px 11px",
+              borderRadius: 12,
               cursor: "pointer",
-              opacity: out ? 0.55 : 1,
-              outline: isFocus ? `2px solid ${s.avatar_color}` : undefined,
-              boxShadow: isFocus ? `0 12px 30px -14px ${s.avatar_color}` : undefined,
+              opacity: out ? 0.52 : 1,
+              background: isFocus ? "#fdf8f4" : busy ? "var(--surface-2)" : "var(--surface)",
+              borderColor: isFocus ? s.avatar_color : busy ? "var(--accent)" : "var(--line)",
+              borderLeft: isFocus || busy || isSpeaking ? `3px solid ${isFocus ? s.avatar_color : "var(--accent)"}` : undefined,
               position: "relative",
               overflow: "hidden",
             }}
             whileHover={{ x: 2 }}
           >
-            {/* thinking shimmer */}
-            <AnimatePresence>
-              {state === "thinking" && (
-                <motion.div
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  style={{
-                    position: "absolute",
-                    inset: 0,
-                    background: `linear-gradient(100deg, transparent 20%, ${s.avatar_color}18 45%, transparent 70%)`,
-                    backgroundSize: "220% 100%",
-                    animation: "tz-shimmer 1.8s linear infinite",
-                    pointerEvents: "none",
-                  }}
-                />
-              )}
-            </AnimatePresence>
-            <div className="row" style={{ gap: 10, position: "relative" }}>
-              <Avatar name={s.display_name} color={s.avatar_color} dead={out} />
-              <div className="col grow" style={{ gap: 1 }}>
-                <div className="row" style={{ gap: 6 }}>
-                  <b className="ellipsis" style={{ fontSize: 13.5 }}>
-                    {s.display_name}
-                  </b>
-                  <span className="pill" style={{ height: 18, fontSize: 10, padding: "0 6px" }}>
-                    {adapterMeta(s.adapter_type).short}
+            {/* Row 1: Avatar + Name + single primary badge + speaking wave + menu */}
+            <div className="row" style={{ gap: 9 }}>
+              <Avatar name={s.display_name} color={s.avatar_color} size="sm" dead={out} />
+              <div className="row grow" style={{ gap: 6, minWidth: 0 }}>
+                <b className="ellipsis" style={{ fontSize: 13.5, color: "var(--tx-0)" }}>
+                  {s.display_name}
+                </b>
+                {primaryTag && (
+                  <span
+                    className={`pill ${primaryTag.tone === "muted" ? "" : primaryTag.tone}`}
+                    style={{ height: 20, fontSize: 10.5, padding: "0 7px", flex: "none" }}
+                  >
+                    {primaryTag.label}
                   </span>
-                </div>
-                <div className="muted ellipsis" style={{ fontSize: 11.5 }}>
-                  {s.model_label || s.seat_id}
-                </div>
+                )}
               </div>
+              {isSpeaking && <SpeakingWave color={s.avatar_color} />}
               <button
+                type="button"
                 className="btn ghost xs icon"
-                style={{ width: 26 }}
+                style={{ width: 24, height: 24, flex: "none" }}
                 onClick={(e) => {
                   e.stopPropagation();
                   onMenu(s, (e.currentTarget as HTMLElement).getBoundingClientRect());
@@ -113,47 +151,49 @@ export function SeatRail({
                 ⋯
               </button>
             </div>
-            <div className="row" style={{ gap: 6, marginTop: 8, position: "relative", flexWrap: "wrap" }}>
-              <span className="pill" style={{ color: meta.color, borderColor: `${meta.color}44`, background: `${meta.color}14` }}>
-                <i className={`dot ${meta.pulse ? "pulse" : ""}`} />
-                {meta.label}
-                {elapsed != null && <span className="num mono" style={{ opacity: 0.85 }}>· {fmtDuration(elapsed)}</span>}
-                {state === "thinking" && tps ? <span className="num mono" style={{ opacity: 0.65 }}>· {tps.toFixed(0)} tok/s</span> : null}
+
+            {/* Row 2: Calm status + active timer (left) and concise model caption (right) */}
+            <div className="row between" style={{ gap: 8, marginTop: 6, fontSize: 11.5 }}>
+              <span className="row" style={{ gap: 6, color: statusColor, fontWeight: busy ? 600 : 500, flex: "none" }}>
+                <i className={`dot ${meta.pulse || (expected && !submitted) ? "pulse" : ""}`} style={{ width: 6, height: 6 }} />
+                <span className="num">{statusText}</span>
               </span>
-              {isSpeaking && (
-                <span className="pill" style={{ gap: 6 }}>
-                  <SpeakingWave color={s.avatar_color} /> 播报中
-                </span>
-              )}
-              {expected && !submitted && state !== "thinking" && state !== "waiting_action" && <span className="pill warn">待交</span>}
-              {tags.map((t, i) => (
-                <span key={i} className={`pill ${t.tone === "muted" ? "" : t.tone}`}>
-                  {t.label}
-                </span>
-              ))}
+              <span
+                className="muted ellipsis"
+                style={{ fontSize: 11, textAlign: "right", minWidth: 0 }}
+                title={`${adapterMeta(s.adapter_type).label} · ${modelCaption}`}
+              >
+                {modelCaption}
+              </span>
             </div>
-            {facts.length > 0 && (
-              <div className="muted" style={{ fontSize: 11.5, marginTop: 6, lineHeight: 1.5, position: "relative" }}>
-                {facts.join(" · ")}
+
+            {/* Row 3 (optional): at most ONE crisp truncated muted metadata line */}
+            {metaLine && (
+              <div
+                className="muted ellipsis"
+                style={{ fontSize: 11, marginTop: 4, lineHeight: 1.4 }}
+                title={metaLine}
+              >
+                {metaLine}
               </div>
             )}
-            {(prog || pr?.stream_stage && pr.stream_stage !== "idle") && state === "thinking" && (
-              <div className="row mono" style={{ gap: 10, marginTop: 6, fontSize: 11, color: "var(--tx-2)" }}>
-                <span>{STREAM_STAGE[prog?.stage ?? pr?.stream_stage ?? "idle"]}</span>
-                <span>{fmtTokens(prog?.stream_chars ?? pr?.stream_chars ?? 0)} 字</span>
-              </div>
-            )}
+
+            {/* Error notice only when an actual runtime error happened */}
             {pr?.error_message && (
-              <div className="pill danger" style={{ marginTop: 6, height: "auto", padding: "4px 8px", whiteSpace: "normal", fontSize: 11 }}>
+              <div
+                className="ellipsis"
+                style={{
+                  marginTop: 5,
+                  fontSize: 11,
+                  color: "var(--danger)",
+                  background: "#fbf1ee",
+                  border: "1px solid #ecd0c9",
+                  borderRadius: 6,
+                  padding: "2px 7px",
+                }}
+                title={pr.error_message}
+              >
                 {pr.error_message}
-              </div>
-            )}
-            {stats && (stats.est_prompt_tokens > 0 || stats.est_cost_usd > 0) && (
-              <div className="row mono" style={{ gap: 10, marginTop: 6, fontSize: 11, color: "var(--tx-3)" }}>
-                <span>↑{fmtTokens(stats.est_prompt_tokens)}</span>
-                <span>↓{fmtTokens(stats.est_completion_tokens)}</span>
-                <span>缓存 {fmtTokens(stats.cached_tokens)}</span>
-                <span>${stats.est_cost_usd.toFixed(3)}</span>
               </div>
             )}
           </motion.div>
@@ -193,7 +233,7 @@ export function SeatMenu({
               zIndex: 96,
               width: 210,
               padding: 6,
-              borderRadius: 16,
+              borderRadius: 14,
               transformOrigin: "top left",
               background: "var(--elev)",
               boxShadow: "var(--shadow-2)",
@@ -224,10 +264,16 @@ export function SeatMenu({
                   color: a.danger ? "var(--danger)" : "var(--tx-0)",
                   opacity: a.disabled ? 0.4 : 1,
                   fontSize: 13,
-                  borderRadius: 10,
+                  borderRadius: 9,
                 }}
               >
-                {hover === i && !a.disabled && <motion.i layoutId="menu-hover" style={{ position: "absolute", inset: 0, borderRadius: 10, background: "var(--bg-1)" }} transition={spring.snappy} />}
+                {hover === i && !a.disabled && (
+                  <motion.i
+                    layoutId="menu-hover"
+                    style={{ position: "absolute", inset: 0, borderRadius: 9, background: "var(--bg-1)" }}
+                    transition={spring.snappy}
+                  />
+                )}
                 <span style={{ position: "relative" }}>{a.label}</span>
               </button>
             ))}

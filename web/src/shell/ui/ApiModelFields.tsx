@@ -1,11 +1,15 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText } from "../api/client";
+import type { ApiProviderKind, ReasoningEffortKind } from "../api/types";
 import { useToast } from "./kit";
 import { Btn, Chip, spring } from "./motion";
 
-export type ApiProvider = "openai_compatible" | "anthropic" | "gemini";
-export type ReasoningEffort = "default" | "none" | "low" | "medium" | "high";
+export type ApiProvider = ApiProviderKind;
+export type ReasoningEffort = ReasoningEffortKind;
+
+const VALID_PROVIDERS: ApiProvider[] = ["openai_compatible", "anthropic", "gemini"];
+const VALID_EFFORTS: ReasoningEffort[] = ["default", "none", "low", "medium", "high"];
 
 const EFFORT_OPTIONS: { value: ReasoningEffort; label: string; tip: string }[] = [
   { value: "default", label: "默认", tip: "使用模型原始默认推理设置" },
@@ -13,6 +17,20 @@ const EFFORT_OPTIONS: { value: ReasoningEffort; label: string; tip: string }[] =
   { value: "low", label: "低", tip: "轻量推理（约 1k 思考预算，快且准）" },
   { value: "medium", label: "中", tip: "均衡推理（约 4k 思考预算，推荐）" },
   { value: "high", label: "高", tip: "深度长考（高推理开销，逻辑最细）" },
+];
+
+const EFFORT_SHORT: Record<ReasoningEffort, string> = {
+  default: "",
+  none: "极速",
+  low: "低",
+  medium: "中",
+  high: "高",
+};
+
+const TURN_TIMEOUT_OPTIONS: { value: number; label: string }[] = [
+  { value: 0, label: "不限（防断流 90s）" },
+  { value: 240, label: "4 分钟" },
+  { value: 600, label: "10 分钟" },
 ];
 
 export interface DiscoveredModel {
@@ -27,26 +45,76 @@ export interface SavedEndpoint {
   provider: ApiProvider;
   base_url: string;
   key_ref: string;
+  model?: string;
+  reasoning_effort?: ReasoningEffort;
+  total_turn_timeout_sec?: number;
 }
 
 const EP_STORAGE_KEY = "tz.api.endpoints.v1";
+const EP_SYNC_EVENT = "tz:api-endpoints-changed";
+const MAX_SAVED_ENDPOINTS = 12;
 const MODEL_CACHE = new Map<string, DiscoveredModel[]>();
+
+function sanitizeSavedEndpoint(raw: unknown): SavedEndpoint | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const provider: ApiProvider =
+    typeof r.provider === "string" && VALID_PROVIDERS.includes(r.provider as ApiProvider)
+      ? (r.provider as ApiProvider)
+      : "openai_compatible";
+  const base_url = typeof r.base_url === "string" ? r.base_url.trim().replace(/\/+$/, "") : "";
+  const key_ref = typeof r.key_ref === "string" ? r.key_ref.trim() : "";
+  const model = typeof r.model === "string" ? r.model.trim() : undefined;
+  const reasoning_effort: ReasoningEffort | undefined =
+    typeof r.reasoning_effort === "string" && VALID_EFFORTS.includes(r.reasoning_effort as ReasoningEffort)
+      ? (r.reasoning_effort as ReasoningEffort)
+      : undefined;
+  const total_turn_timeout_sec =
+    typeof r.total_turn_timeout_sec === "number" && Number.isFinite(r.total_turn_timeout_sec) && r.total_turn_timeout_sec >= 0
+      ? r.total_turn_timeout_sec
+      : undefined;
+  const id = typeof r.id === "string" && r.id ? r.id : `${provider}|${base_url}|${key_ref}|${model ?? ""}`;
+  const label = typeof r.label === "string" && r.label.trim() ? r.label.trim() : base_url || key_ref || model || provider;
+  const out: SavedEndpoint = { id, label, provider, base_url, key_ref };
+  if (model) out.model = model;
+  if (reasoning_effort !== undefined) out.reasoning_effort = reasoning_effort;
+  if (total_turn_timeout_sec !== undefined) out.total_turn_timeout_sec = total_turn_timeout_sec;
+  return out;
+}
 
 export function loadSavedEndpoints(): SavedEndpoint[] {
   try {
     const raw = localStorage.getItem(EP_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.slice(0, 8) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(sanitizeSavedEndpoint)
+      .filter((x): x is SavedEndpoint => x !== null)
+      .slice(0, MAX_SAVED_ENDPOINTS);
   } catch {
     return [];
   }
 }
 
-export function rememberApiEndpoint(ep: { provider: ApiProvider; base_url: string; key_ref: string }) {
+export function rememberApiEndpoint(ep: {
+  provider: ApiProvider;
+  base_url: string;
+  key_ref: string;
+  model?: string;
+  reasoning_effort?: ReasoningEffort;
+  total_turn_timeout_sec?: number;
+  label?: string;
+}) {
   const base = ep.base_url.trim().replace(/\/+$/, "");
-  if (!base && !ep.key_ref) return;
-  const id = `${ep.provider}|${base}|${ep.key_ref}`;
+  const keyRef = ep.key_ref.trim();
+  const model = (ep.model ?? "").trim();
+  if (!base && !keyRef && !model) return;
+
+  const stubIdLegacy = `${ep.provider}|${base}|${keyRef}`;
+  const stubIdEmptyModel = `${ep.provider}|${base}|${keyRef}|`;
+  const id = `${ep.provider}|${base}|${keyRef}|${model}`;
+
   let hostLabel = ep.provider === "anthropic" ? "Anthropic" : ep.provider === "gemini" ? "Gemini" : "OpenAI";
   if (base) {
     try {
@@ -55,11 +123,35 @@ export function rememberApiEndpoint(ep: { provider: ApiProvider; base_url: strin
       hostLabel = base.slice(0, 24);
     }
   }
-  const label = ep.key_ref ? `${hostLabel} (${ep.key_ref.replace(/^(vault|env):/, "")})` : hostLabel;
-  const cur = loadSavedEndpoints().filter((x) => x.id !== id);
-  const next: SavedEndpoint[] = [{ id, label, provider: ep.provider, base_url: base, key_ref: ep.key_ref }, ...cur].slice(0, 6);
+  const keyShort = keyRef ? keyRef.replace(/^(vault|env):/, "") : "";
+  const effortShort = ep.reasoning_effort ? EFFORT_SHORT[ep.reasoning_effort] : "";
+  const baseLabel = keyShort ? `${hostLabel} (${keyShort})` : hostLabel;
+  const autoLabel = model ? `${model} · ${baseLabel}${effortShort ? ` · ${effortShort}` : ""}` : baseLabel;
+  const label = ep.label?.trim() || autoLabel;
+
+  const entry: SavedEndpoint = {
+    id,
+    label,
+    provider: ep.provider,
+    base_url: base,
+    key_ref: keyRef,
+  };
+  if (model) entry.model = model;
+  if (ep.reasoning_effort !== undefined) entry.reasoning_effort = ep.reasoning_effort;
+  if (typeof ep.total_turn_timeout_sec === "number" && Number.isFinite(ep.total_turn_timeout_sec) && ep.total_turn_timeout_sec >= 0) {
+    entry.total_turn_timeout_sec = ep.total_turn_timeout_sec;
+  }
+
+  const cur = loadSavedEndpoints().filter((x) => {
+    if (x.id === id) return false;
+    // Drop legacy/empty-model stubs for the exact same endpoint once a model profile is stored
+    if (x.id === stubIdLegacy || x.id === stubIdEmptyModel) return false;
+    return true;
+  });
+  const next: SavedEndpoint[] = [entry, ...cur].slice(0, MAX_SAVED_ENDPOINTS);
   try {
     localStorage.setItem(EP_STORAGE_KEY, JSON.stringify(next));
+    window.dispatchEvent(new Event(EP_SYNC_EVENT));
   } catch {
     /* ignore storage quota */
   }
@@ -88,6 +180,7 @@ export interface ApiModelFieldsValue {
   key_ref: string;
   inline_key: string;
   reasoning_effort?: ReasoningEffort;
+  total_turn_timeout_sec?: number;
 }
 
 export function ApiModelFields({
@@ -114,6 +207,17 @@ export function ApiModelFields({
 
   const cacheKey = `${value.provider}|${value.base_url.trim().replace(/\/+$/, "")}|${value.key_ref}|${value.inline_key ? "inline" : ""}`;
 
+  // Keep saved profile list synced across multiple seat editors on the same page
+  useEffect(() => {
+    const sync = () => setSavedEps(loadSavedEndpoints());
+    window.addEventListener(EP_SYNC_EVENT, sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener(EP_SYNC_EVENT, sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
   const fetchModels = useCallback(
     async (silent = false, force = false) => {
       if (!force && MODEL_CACHE.has(cacheKey)) {
@@ -132,7 +236,14 @@ export function ApiModelFields({
         MODEL_CACHE.set(cacheKey, list);
         setModels(list);
         if (value.base_url.trim() || value.key_ref) {
-          rememberApiEndpoint({ provider: value.provider, base_url: value.base_url, key_ref: value.key_ref });
+          rememberApiEndpoint({
+            provider: value.provider,
+            base_url: value.base_url,
+            key_ref: value.key_ref,
+            model: value.model,
+            reasoning_effort: value.reasoning_effort,
+            total_turn_timeout_sec: value.total_turn_timeout_sec,
+          });
           setSavedEps(loadSavedEndpoints());
         }
         if (!silent) {
@@ -149,7 +260,7 @@ export function ApiModelFields({
         setLoading(false);
       }
     },
-    [cacheKey, toast, value.base_url, value.inline_key, value.key_ref, value.provider],
+    [cacheKey, toast, value.base_url, value.inline_key, value.key_ref, value.model, value.provider, value.reasoning_effort, value.total_turn_timeout_sec],
   );
 
   // Auto-fetch models silently only when explicit credentials exist (key_ref chosen, inline_key typed) or loopback base_url
@@ -189,6 +300,28 @@ export function ApiModelFields({
     return models.filter((m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q));
   }, [models, value.model]);
 
+  const canSaveProfile = Boolean(value.base_url.trim() || value.key_ref || value.model.trim());
+  const curTimeout = typeof value.total_turn_timeout_sec === "number" && Number.isFinite(value.total_turn_timeout_sec) ? value.total_turn_timeout_sec : 0;
+  const hasCustomTimeout = !TURN_TIMEOUT_OPTIONS.some((o) => o.value === curTimeout);
+
+  const saveCurrentProfile = () => {
+    if (!canSaveProfile) return;
+    rememberApiEndpoint({
+      provider: value.provider,
+      base_url: value.base_url,
+      key_ref: value.key_ref,
+      model: value.model,
+      reasoning_effort: value.reasoning_effort ?? "default",
+      total_turn_timeout_sec: curTimeout,
+    });
+    setSavedEps(loadSavedEndpoints());
+    if (value.inline_key.trim()) {
+      toast("已存为常用配置（临时粘贴的 Key 不会写入，建议用密钥库绑定 key_ref）");
+    } else {
+      toast("已存为常用 API 配置");
+    }
+  };
+
   return (
     <div className="col" style={{ gap: 10, paddingTop: 12 }}>
       <div className="row wrap" style={{ gap: 6, alignItems: "center" }}>
@@ -197,32 +330,57 @@ export function ApiModelFields({
             {p === "openai_compatible" ? "OpenAI 兼容" : p === "anthropic" ? "Anthropic" : "Gemini"}
           </Chip>
         ))}
-        {savedEps.length > 0 && (
-          <select
-            className="select"
-            value=""
-            onChange={(e) => {
-              const picked = savedEps.find((x) => x.id === e.target.value);
-              if (picked) {
-                onChange({ provider: picked.provider, base_url: picked.base_url, key_ref: picked.key_ref });
-              }
-            }}
-            style={{ maxWidth: 190, height: 28, fontSize: 11.5, padding: "0 24px 0 9px", marginLeft: "auto" }}
-            title="一键填入最近用过的接口地址与密钥"
-          >
-            <option value="">常用接口预设…</option>
-            {savedEps.map((ep) => (
-              <option key={ep.id} value={ep.id}>
-                {ep.label}
-              </option>
-            ))}
-          </select>
-        )}
+        <div className="row" style={{ gap: 5, marginLeft: "auto", minWidth: 0 }}>
+          {savedEps.length > 0 && (
+            <select
+              className="select"
+              value=""
+              onChange={(e) => {
+                const picked = savedEps.find((x) => x.id === e.target.value);
+                if (!picked) return;
+                const patch: Partial<ApiModelFieldsValue> = {
+                  provider: picked.provider,
+                  base_url: picked.base_url,
+                  key_ref: picked.key_ref,
+                };
+                if (picked.reasoning_effort !== undefined) patch.reasoning_effort = picked.reasoning_effort;
+                if (picked.total_turn_timeout_sec !== undefined) patch.total_turn_timeout_sec = picked.total_turn_timeout_sec;
+                onChange(patch);
+                if (picked.model) {
+                  onModelChange(picked.model);
+                }
+                toast(`已填入配置：${picked.label}`);
+              }}
+              style={{ maxWidth: 210, height: 28, fontSize: 11.5, padding: "0 24px 0 9px" }}
+              title="一键填入完整单座 API 配置（含服务商、地址、密钥绑定、模型、思考强度与超时）"
+            >
+              <option value="">常用 API 配置…</option>
+              {savedEps.map((ep) => (
+                <option key={ep.id} value={ep.id}>
+                  {ep.label}
+                </option>
+              ))}
+            </select>
+          )}
+          {canSaveProfile && (
+            <Btn
+              size="xs"
+              onClick={saveCurrentProfile}
+              title="将当前单座服务商、URL、密钥引用、模型与推理设置存为常用配置"
+              style={{ height: 28, padding: "0 9px", fontSize: 11.5 }}
+            >
+              存配置
+            </Btn>
+          )}
+        </div>
       </div>
 
       <div className="row" style={{ gap: 8 }}>
         <select className="select" value={value.key_ref} onChange={(e) => onChange({ key_ref: e.target.value })} style={{ maxWidth: 220 }}>
           <option value="">密钥：自动 / 环境变量</option>
+          {value.key_ref && !vaultKeys.includes(value.key_ref) && (
+            <option value={value.key_ref}>{value.key_ref}（未在密钥库）</option>
+          )}
           {vaultKeys.map((k) => (
             <option key={k} value={k}>
               {k}
@@ -322,6 +480,16 @@ export function ApiModelFields({
                         onClick={() => {
                           onModelChange(m.id);
                           setOpenList(false);
+                          if (value.base_url.trim() || value.key_ref) {
+                            rememberApiEndpoint({
+                              provider: value.provider,
+                              base_url: value.base_url,
+                              key_ref: value.key_ref,
+                              model: m.id,
+                              reasoning_effort: value.reasoning_effort ?? "default",
+                              total_turn_timeout_sec: curTimeout,
+                            });
+                          }
                         }}
                         className="row between"
                         style={{
@@ -354,25 +522,49 @@ export function ApiModelFields({
         </AnimatePresence>
       </div>
 
-      <div className="row wrap" style={{ gap: 5, alignItems: "center" }}>
-        <span className="muted" style={{ fontSize: 11.5, marginRight: 2 }}>
-          思考强度
-        </span>
-        {EFFORT_OPTIONS.map((opt) => {
-          const cur = value.reasoning_effort ?? "default";
-          return (
-            <Chip
-              key={opt.value}
-              active={cur === opt.value}
-              layoutGroup={`eff-${uid}`}
-              onClick={() => onChange({ reasoning_effort: opt.value })}
-            >
-              <span title={opt.tip} style={{ fontSize: 11.5 }}>
+      <div className="row wrap between" style={{ gap: "8px 12px", alignItems: "center" }}>
+        <div className="row wrap" style={{ gap: 5, alignItems: "center" }}>
+          <span className="muted" style={{ fontSize: 11.5, marginRight: 2 }}>
+            思考强度
+          </span>
+          {EFFORT_OPTIONS.map((opt) => {
+            const cur = value.reasoning_effort ?? "default";
+            return (
+              <Chip
+                key={opt.value}
+                active={cur === opt.value}
+                layoutGroup={`eff-${uid}`}
+                onClick={() => onChange({ reasoning_effort: opt.value })}
+              >
+                <span title={opt.tip} style={{ fontSize: 11.5 }}>
+                  {opt.label}
+                </span>
+              </Chip>
+            );
+          })}
+        </div>
+
+        <label className="row" style={{ gap: 6, alignItems: "center" }}>
+          <span className="muted" style={{ fontSize: 11.5, whiteSpace: "nowrap" }}>
+            单轮总超时
+          </span>
+          <select
+            className="select"
+            value={String(curTimeout)}
+            onChange={(e) => onChange({ total_turn_timeout_sec: Number(e.target.value) })}
+            style={{ width: "auto", minWidth: 140, height: 28, fontSize: 11.5, padding: "0 24px 0 9px" }}
+            title="单轮模型总耗时上限：0 = 只要流式仍在持续输出就不强杀，仅由 90s 无输出防断流守护"
+          >
+            {TURN_TIMEOUT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={String(opt.value)}>
                 {opt.label}
-              </span>
-            </Chip>
-          );
-        })}
+              </option>
+            ))}
+            {hasCustomTimeout && (
+              <option value={String(curTimeout)}>{curTimeout} 秒</option>
+            )}
+          </select>
+        </label>
       </div>
     </div>
   );

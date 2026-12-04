@@ -18,6 +18,9 @@ from server.core.models import (
     ViewProjection,
 )
 
+# Sentinel phase_id projected to non-God seats for public events emitted during HIDDEN phases.
+HIDDEN_PHASE_ID: str = "hidden_phase"
+
 # Events that MUST NEVER be visible to ordinary seats regardless of declared scope.
 GOD_ONLY_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -103,7 +106,10 @@ class VisibilityFilter:
                 result.append(event)
             else:
                 clean_payload = _strip_keys_recursive(event.payload, FORBIDDEN_SEAT_KEYS)
-                result.append(event.model_copy(update={"payload": clean_payload}))
+                updates: dict[str, Any] = {"payload": clean_payload}
+                if event.hidden_phase and event.visibility.scope == "public":
+                    updates["phase_id"] = HIDDEN_PHASE_ID
+                result.append(event.model_copy(update=updates))
         return result
 
     @staticmethod

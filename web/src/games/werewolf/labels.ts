@@ -275,12 +275,12 @@ export function eventCue(e: DomainEvent): EventCue | undefined {
   const p = e.payload ?? {};
   const actor = p.seat_id ?? e.actor_seat_id ?? "";
   switch (t) {
+    // Choreographed by werewolf/director.ts with Moderator Curtain Beats + moderator TTS (avoid double cues):
     case "werewolf.night_started":
-      return { sfx: "powerDown" };
-    case "werewolf.dawn_announced": {
-      const deaths = p.deaths ?? p.dead_seats ?? p.night_deaths ?? [];
-      return { sfx: Array.isArray(deaths) && deaths.length > 0 ? "klaxon" : "stamp" };
-    }
+    case "werewolf.dawn_announced":
+    case "werewolf.sheriff_elected":
+    case "werewolf.idiot_revealed":
+      return undefined;
     case "werewolf.sheriff_speech": {
       const txt = String(p.speech ?? "").trim();
       return {
@@ -300,26 +300,20 @@ export function eventCue(e: DomainEvent): EventCue | undefined {
       return txt ? { line: { seatId: actor, text: txt, kind: "last_words" } } : undefined;
     }
     case "werewolf.hunter_shot": {
+      // SFX + announcement handled by director.ts; only read the hunter's spoken words if any
       const txt = String(p.words ?? "").trim();
-      return {
-        sfx: p.target ? "slash" : "stamp",
-        line: txt ? { seatId: actor, text: txt, kind: "hunter" } : undefined,
-      };
+      return txt ? { line: { seatId: actor, text: txt, kind: "hunter" } } : undefined;
     }
     case "werewolf.wolf_exploded": {
+      // SFX + announcement handled by director.ts; only read the wolf's parting words if any
       const txt = String(p.words ?? "").trim();
-      return {
-        sfx: "siren",
-        line: txt ? { seatId: actor, text: txt, kind: "explode" } : undefined,
-      };
+      return txt ? { line: { seatId: actor, text: txt, kind: "explode" } } : undefined;
     }
-    case "werewolf.sheriff_elected":
     case "werewolf.sheriff_transferred":
       return { sfx: "stamp" };
     case "werewolf.vote_resolved":
-      return { sfx: p.exiled || p.result ? "whoosh" : "stamp" };
-    case "werewolf.idiot_revealed":
-      return { sfx: "chord" };
+      // SFX + ballot tally curtain + moderator TTS handled by director.ts
+      return undefined;
     case "werewolf.god_card":
       return { sfx: "klaxon" };
     case "werewolf.post_game_comment": {

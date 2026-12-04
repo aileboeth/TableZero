@@ -54,8 +54,8 @@ export const werewolfStage: StagePlugin = {
     view?.public_board?.final_roles?.[sid]?.faction ??
     (view?.viewer === sid ? view?.private_state?.faction : undefined),
   seatOut: (view, sid) => isDead(view, sid),
-  // Pause floating danmaku when speeches / wolf conspiracy / tea party already show thoughts inline
-  muteDanmaku: (view) => /speech|discuss|last_words|post_game_chat/.test(view?.phase_id ?? ""),
+  // The Werewolf 2-zone Focus Theater presents live thoughts, drafts, and speeches directly on stage.
+  muteDanmaku: (view) => Boolean(view?.phase_id),
   eventStyle,
   eventCue,
   setupDefaults: { enable_post_game_chat: true },

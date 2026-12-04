@@ -355,7 +355,7 @@ class WerewolfPlugin:
             return TurnPolicy(
                 mode=TurnMode.SEQUENTIAL,
                 expected_seats=expected,
-                pending_visibility=PendingVisibility.SUBMITTED_STATUS_ONLY,
+                pending_visibility=PendingVisibility.HIDDEN,
             )
 
         if phase in {
@@ -410,28 +410,28 @@ class WerewolfPlugin:
             return TurnPolicy(
                 mode=TurnMode.SIMULTANEOUS,
                 expected_seats=self._alive_seats_with_role(state, "werewolf"),
-                pending_visibility=PendingVisibility.SUBMITTED_STATUS_ONLY,
+                pending_visibility=PendingVisibility.HIDDEN,
             )
 
         if phase == "night_guard":
             return TurnPolicy(
                 mode=TurnMode.SIMULTANEOUS,
                 expected_seats=self._alive_seats_with_role(state, "guard"),
-                pending_visibility=PendingVisibility.SUBMITTED_STATUS_ONLY,
+                pending_visibility=PendingVisibility.HIDDEN,
             )
 
         if phase == "night_seer":
             return TurnPolicy(
                 mode=TurnMode.SIMULTANEOUS,
                 expected_seats=self._alive_seats_with_role(state, "seer"),
-                pending_visibility=PendingVisibility.SUBMITTED_STATUS_ONLY,
+                pending_visibility=PendingVisibility.HIDDEN,
             )
 
         if phase == "night_witch":
             return TurnPolicy(
                 mode=TurnMode.SIMULTANEOUS,
                 expected_seats=self._active_witch_seats(state),
-                pending_visibility=PendingVisibility.SUBMITTED_STATUS_ONLY,
+                pending_visibility=PendingVisibility.HIDDEN,
             )
 
         if phase == "sheriff_signup":
@@ -2375,12 +2375,24 @@ class WerewolfPlugin:
         if seat.get("truth_serum_prompt"):
             seat_private["truth_serum_prompt"] = seat["truth_serum_prompt"]
 
+        view_phase_id = phase_id
+        view_phase_label = phase_label
+        if state.get("time_of_day") == "night":
+            policy = self.get_turn_policy(state)
+            if viewer not in policy.expected_seats:
+                view_phase_id = "night"
+                view_phase_label = "暗夜降临（请闭眼）"
+                public_board["phase_id"] = view_phase_id
+                public_board["phase_label"] = view_phase_label
+                public_board["speaking_order"] = []
+                public_board["current_speaker"] = None
+
         return ViewProjection(
             viewer=viewer,
             game_id="werewolf",
             round_no=round_no,
-            phase_id=phase_id,
-            phase_label=phase_label,
+            phase_id=view_phase_id,
+            phase_label=view_phase_label,
             public_board=public_board,
             private_state=seat_private,
         )

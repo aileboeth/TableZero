@@ -279,6 +279,7 @@ class MatchManager:
         resolved_seed = seed if seed is not None else secrets.randbelow(2**31 - 1)
         resolved_limits = limits or MatchLimits(
             default_turn_timeout_sec=self.settings.default_turn_timeout_sec,
+            external_turn_timeout_sec=self.settings.default_external_turn_timeout_sec,
             poll_timeout_sec=self.settings.default_poll_timeout_sec,
             max_total_turns=self.settings.max_total_turns,
             max_consecutive_system_steps=self.settings.max_consecutive_system_steps,

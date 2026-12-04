@@ -8,15 +8,18 @@ from __future__ import annotations
 import secrets
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from server.adapters.tts_bridge import TtsBridge, TtsBrowserModeError, TtsConfig
 from server.api.deps import (
     AppContext,
     format_seat_prompt_bundle,
     require_god,
     resolve_request_base_url,
 )
+from server.core.errors import ErrorCode
 from server.core.models import (
     ActionInput,
     AdapterType,
@@ -25,6 +28,7 @@ from server.core.models import (
     GodInterventionRequest,
     utc_now,
 )
+from server.storage.presets_store import LineupPresetsStore
 
 router = APIRouter(prefix="/api/v1", tags=["god"])
 
@@ -84,6 +88,35 @@ class DiscoverModelsBody(BaseModel):
     inline_api_key: str | None = Field(default=None, repr=False)
     proxy_mode: Literal["system", "custom", "direct"] = "system"
     include_all: bool = False
+
+
+class UpsertLineupBody(BaseModel):
+    id: str | None = None
+    name: str = Field(min_length=1, max_length=60)
+    description: str | None = Field(default="", max_length=200)
+    seats: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TtsSpeakBody(BaseModel):
+    text: str
+    seat_id: str | None = None
+    seat_name: str | None = None
+    kind: str | None = "speech"
+    voice_id: str | None = None
+
+
+def _get_lineup_store(ctx: AppContext) -> LineupPresetsStore:
+    return LineupPresetsStore(ctx.settings.lineup_presets_path)
+
+
+def _get_tts_bridge(ctx: AppContext, request: Request | None = None) -> TtsBridge:
+    transport = getattr(request.app.state, "tts_http_transport", None) if request is not None else None
+    return TtsBridge(
+        config_path=ctx.settings.tts_config_path,
+        settings=ctx.settings,
+        key_vault=ctx.key_vault,
+        http_transport=transport,
+    )
 
 
 # ------------------------------------------------------------------
@@ -148,6 +181,94 @@ async def delete_api_key(
 ) -> dict[str, Any]:
     deleted = ctx.key_vault.delete_key(key_name)
     return {"deleted": deleted, "key_name": key_name}
+
+
+# ------------------------------------------------------------------
+# Server-Persisted Lineup / Roster Templates (zero secret persistence)
+# ------------------------------------------------------------------
+
+
+@router.get("/god/lineups")
+async def list_lineup_presets(ctx: AppContext = Depends(require_god)) -> dict[str, Any]:
+    store = _get_lineup_store(ctx)
+    return {"lineups": store.list_lineups()}
+
+
+@router.post("/god/lineups")
+async def upsert_lineup_preset(
+    body: UpsertLineupBody,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    store = _get_lineup_store(ctx)
+    try:
+        lineup = store.upsert_lineup(
+            name=body.name,
+            description=body.description or "",
+            seats=body.seats,
+            lineup_id=body.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return {"lineup": lineup}
+
+
+@router.delete("/god/lineups/{lineup_id}")
+async def delete_lineup_preset(
+    lineup_id: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    store = _get_lineup_store(ctx)
+    deleted = store.delete_lineup(lineup_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Lineup preset '{lineup_id}' not found.")
+    return {"deleted": True, "id": lineup_id}
+
+
+# ------------------------------------------------------------------
+# Pluggable Voice-Cloning / OpenAI-Compatible TTS Bridge
+# ------------------------------------------------------------------
+
+
+@router.get("/god/tts/config")
+async def get_tts_config(ctx: AppContext = Depends(require_god)) -> dict[str, Any]:
+    bridge = _get_tts_bridge(ctx)
+    return {"config": bridge.load_config().model_dump(mode="json")}
+
+
+@router.put("/god/tts/config")
+async def update_tts_config(
+    body: TtsConfig,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    bridge = _get_tts_bridge(ctx)
+    saved = bridge.save_config(body)
+    return {"config": saved.model_dump(mode="json")}
+
+
+@router.post("/god/tts/speak")
+async def tts_speak(
+    body: TtsSpeakBody,
+    request: Request,
+    ctx: AppContext = Depends(require_god),
+) -> Response:
+    bridge = _get_tts_bridge(ctx, request)
+    try:
+        audio_bytes, content_type = await bridge.synthesize(
+            text=body.text,
+            seat_id=body.seat_id,
+            seat_name=body.seat_name,
+            kind=body.kind or "speech",
+            voice_id=body.voice_id,
+        )
+    except TtsBrowserModeError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": str(exc),
+                "error_code": ErrorCode.ERR_INVALID_ACTION_SCHEMA.value,
+            },
+        )
+    return Response(content=audio_bytes, media_type=content_type)
 
 
 # ------------------------------------------------------------------

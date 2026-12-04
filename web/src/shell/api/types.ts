@@ -144,7 +144,10 @@ export interface MatchSummary {
   current_phase: PhaseState | null;
   turn_seq: number;
   event_seq: number;
-  limits: Record<string, unknown> & { default_turn_timeout_sec?: number };
+  limits: Record<string, unknown> & {
+    default_turn_timeout_sec?: number;
+    external_turn_timeout_sec?: number;
+  };
   queued_interventions?: QueuedIntervention[];
   outcome: GameOutcome | null;
   parent_match_id: string | null;
@@ -174,6 +177,7 @@ export interface DomainEvent {
   actor_seat_id: string | null;
   payload: Record<string, any>;
   summary_text: string;
+  hidden_phase?: boolean;
 }
 
 export interface ViewProjection {
@@ -279,6 +283,34 @@ export interface SeatPromptBundle {
   join_command_bash?: string;
   nudge_command_ps?: string;
   [k: string]: unknown;
+}
+
+export type ApiProviderKind = "openai_compatible" | "anthropic" | "gemini";
+export type ReasoningEffortKind = "default" | "none" | "low" | "medium" | "high";
+
+export interface LineupSeatTemplate {
+  display_name: string;
+  avatar_color: string;
+  adapter_type: AdapterType;
+  model_label?: string | null;
+  provider?: ApiProviderKind;
+  model?: string;
+  base_url?: string;
+  api_key_ref?: string;
+  reasoning_effort?: ReasoningEffortKind;
+  proxy_mode?: string;
+  total_turn_timeout_sec?: number;
+  archetype?: string;
+  voice_id?: string | null;
+  brand?: string | null;
+}
+
+export interface LineupPreset {
+  id: string;
+  name: string;
+  description?: string;
+  updated_at?: string;
+  seats: LineupSeatTemplate[];
 }
 
 export interface WsFrame<P = any> {

@@ -50,11 +50,14 @@ class Settings(BaseModel):
     god_token: str = Field(default_factory=lambda: f"gt_{secrets.token_hex(16)}")
     upstream_proxy: str | None = None
 
-    # Three-tier monotonic timeout hierarchy: poll (45s) < API (240s) <= logic (300s)
+    # Timeout hierarchy: poll (45s); API/turn defaults 0 = unlimited while actively streaming
+    # (API adapter enforces ttft_timeout_sec=150s & stream_idle_timeout_sec=90s; explicit >0 caps apply;
+    # CLI / MCP seats fall back to default_external_turn_timeout_sec=300s when default_turn_timeout_sec=0)
     default_poll_timeout_sec: int = 45
     max_poll_timeout_sec: int = 50
-    default_api_timeout_sec: int = 240
-    default_turn_timeout_sec: int = 300
+    default_api_timeout_sec: int = 0
+    default_turn_timeout_sec: int = 0
+    default_external_turn_timeout_sec: int = 300
     max_total_turns: int = 300
     max_consecutive_system_steps: int = 16
 
@@ -101,6 +104,14 @@ class Settings(BaseModel):
     @property
     def instance_meta_path(self) -> Path:
         return self.resolved_data_dir / "server.instance.json"
+
+    @property
+    def lineup_presets_path(self) -> Path:
+        return self.resolved_data_dir / "lineup_presets.json"
+
+    @property
+    def tts_config_path(self) -> Path:
+        return self.resolved_data_dir / "tts_config.json"
 
     @property
     def web_dist_dir(self) -> Path:

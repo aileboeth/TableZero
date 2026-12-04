@@ -21,7 +21,20 @@ export const hasDraft = (p?: SeatProgress | null) => !!p && !!((p.preview_text ?
  * - Smart sticky auto-scroll: sticks to bottom until the user scrolls up, with a one-click jump-to-bottom pill;
  * - Keeps BOTH reasoning chain and output draft visible instead of wiping reasoning when JSON starts.
  */
-export function LiveDraft({ seat, progress, compact, label }: { seat?: SeatInfo; progress: SeatProgress; compact?: boolean; label?: string }) {
+export function LiveDraft({
+  seat,
+  progress,
+  compact,
+  label,
+  accent,
+}: {
+  seat?: SeatInfo;
+  progress: SeatProgress;
+  compact?: boolean;
+  label?: string;
+  /** solid lead rule colour: marks the draft as "the one to read now" in a featured slot */
+  accent?: string;
+}) {
   const now = useNow(500);
   const elapsed = progress.elapsed_sec + Math.max(0, now - progress.at_ms) / 1000;
   const draft = splitPreview(progress.preview_text);
@@ -51,7 +64,7 @@ export function LiveDraft({ seat, progress, compact, label }: { seat?: SeatInfo;
     if (el) el.scrollTop = el.scrollHeight;
   };
 
-  const maxH = expanded ? 360 : compact ? 150 : 210;
+  const maxH = expanded ? 360 : compact ? 150 : accent ? 240 : 210;
 
   return (
     <motion.div
@@ -64,8 +77,9 @@ export function LiveDraft({ seat, progress, compact, label }: { seat?: SeatInfo;
         position: "relative",
         borderRadius: 12,
         padding: compact ? "7px 10px" : "9px 12px",
-        border: `1px dashed ${color}88`,
-        background: "var(--surface-2)",
+        border: accent ? `1px solid ${accent}44` : `1px dashed ${color}88`,
+        borderLeft: accent ? `3px solid ${accent}` : undefined,
+        background: accent ? "#ffffff" : "var(--surface-2)",
       }}
     >
       <div className="row" style={{ gap: 8, fontSize: 11.5, marginBottom: 5 }}>
@@ -100,8 +114,8 @@ export function LiveDraft({ seat, progress, compact, label }: { seat?: SeatInfo;
         onWheel={(e) => e.stopPropagation()}
         className="scroll"
         style={{
-          fontSize: 12.5,
-          lineHeight: 1.62,
+          fontSize: accent && !compact ? 13.5 : 12.5,
+          lineHeight: accent && !compact ? 1.7 : 1.62,
           maxHeight: maxH,
           overflowY: "auto",
           paddingRight: 4,

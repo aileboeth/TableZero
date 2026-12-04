@@ -159,10 +159,11 @@ async def get_match(
         return {"match": actor.build_match_summary_locked()}
 
     seat_tok = extract_bearer_or_header(request, header_name="x-seat-token", allow_query_param=True)
-    if seat_tok and actor.resolve_seat_by_token(seat_tok) is not None:
-        summary = actor.build_match_summary_locked()
-        summary.pop("queued_interventions", None)
-        return {"match": summary}
+    if seat_tok:
+        seat = actor.resolve_seat_by_token(seat_tok)
+        if seat is not None:
+            summary = await actor.get_match_summary_for_seat(seat.seat_id)
+            return {"match": summary}
 
     raise UnauthorizedError("Valid god_token or seat_token required.")
 

@@ -836,6 +836,217 @@
         }
       }
     },
+    "/api/v1/god/lineups": {
+      "get": {
+        "tags": [
+          "god"
+        ],
+        "summary": "List Lineup Presets",
+        "operationId": "list_lineup_presets_api_v1_god_lineups_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Lineup Presets Api V1 God Lineups Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "god"
+        ],
+        "summary": "Upsert Lineup Preset",
+        "operationId": "upsert_lineup_preset_api_v1_god_lineups_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertLineupBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Upsert Lineup Preset Api V1 God Lineups Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/god/lineups/{lineup_id}": {
+      "delete": {
+        "tags": [
+          "god"
+        ],
+        "summary": "Delete Lineup Preset",
+        "operationId": "delete_lineup_preset_api_v1_god_lineups__lineup_id__delete",
+        "parameters": [
+          {
+            "name": "lineup_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Lineup Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Lineup Preset Api V1 God Lineups  Lineup Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/god/tts/config": {
+      "get": {
+        "tags": [
+          "god"
+        ],
+        "summary": "Get Tts Config",
+        "operationId": "get_tts_config_api_v1_god_tts_config_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Tts Config Api V1 God Tts Config Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "god"
+        ],
+        "summary": "Update Tts Config",
+        "operationId": "update_tts_config_api_v1_god_tts_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TtsConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Update Tts Config Api V1 God Tts Config Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/god/tts/speak": {
+      "post": {
+        "tags": [
+          "god"
+        ],
+        "summary": "Tts Speak",
+        "operationId": "tts_speak_api_v1_god_tts_speak_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TtsSpeakBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/matches/{match_id}/god/start": {
       "post": {
         "tags": [
@@ -2781,6 +2992,11 @@
           "default_turn_timeout_sec": {
             "type": "integer",
             "title": "Default Turn Timeout Sec",
+            "default": 0
+          },
+          "external_turn_timeout_sec": {
+            "type": "integer",
+            "title": "External Turn Timeout Sec",
             "default": 300
           },
           "poll_timeout_sec": {
@@ -2976,6 +3192,174 @@
           "api_key"
         ],
         "title": "StoreKeyBody"
+      },
+      "TtsConfig": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "browser",
+              "openai_compatible",
+              "custom_clone"
+            ],
+            "title": "Mode",
+            "default": "browser"
+          },
+          "base_url": {
+            "type": "string",
+            "title": "Base Url",
+            "default": ""
+          },
+          "api_key_ref": {
+            "type": "string",
+            "title": "Api Key Ref",
+            "default": ""
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "default": "tts-1"
+          },
+          "moderator_voice": {
+            "type": "string",
+            "title": "Moderator Voice",
+            "default": "zh-narrator"
+          },
+          "default_voice": {
+            "type": "string",
+            "title": "Default Voice",
+            "default": "alloy"
+          },
+          "seat_voices": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Seat Voices"
+          },
+          "speed": {
+            "type": "number",
+            "maximum": 4.0,
+            "minimum": 0.25,
+            "title": "Speed",
+            "default": 1.0
+          },
+          "timeout_sec": {
+            "type": "number",
+            "maximum": 120.0,
+            "minimum": 1.0,
+            "title": "Timeout Sec",
+            "default": 20.0
+          }
+        },
+        "type": "object",
+        "title": "TtsConfig",
+        "description": "Non-secret persisted configuration for the pluggable TTS bridge."
+      },
+      "TtsSpeakBody": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "seat_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seat Id"
+          },
+          "seat_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seat Name"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind",
+            "default": "speech"
+          },
+          "voice_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "TtsSpeakBody"
+      },
+      "UpsertLineupBody": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 60,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "default": ""
+          },
+          "seats": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Seats"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "UpsertLineupBody"
       },
       "ValidationError": {
         "properties": {

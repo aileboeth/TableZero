@@ -19,6 +19,7 @@ import time
 from collections import deque
 from typing import Any
 
+from server.adapters.trust_betrayal_bot import TrustBetrayalBotBrain
 from server.adapters.werewolf_bot import WerewolfBotBrain
 from server.core.adapter_api import AdapterCallbacks
 from server.core.errors import ArenaError, ErrorCode
@@ -192,12 +193,13 @@ class RuleBotSeatAdapter:
         self._paused_packet: TurnPacket | None = None
         self._exited: bool = False
 
-        # Per-seat memory for space_impostor & werewolf heuristics
+        # Per-seat memory for space_impostor, werewolf & trust_betrayal heuristics
         self._suspicion: dict[str, int] = {}
         self._cleared_seats: set[str] = set()
         self._recent_clues: list[str] = []
         self._visited_rooms: list[str] = []
         self._werewolf_brain: WerewolfBotBrain = WerewolfBotBrain()
+        self._trust_betrayal_brain: TrustBetrayalBotBrain = TrustBetrayalBotBrain()
 
     async def bind(
         self,
@@ -226,6 +228,12 @@ class RuleBotSeatAdapter:
         self._recent_clues.clear()
         self._visited_rooms.clear()
         self._werewolf_brain.bind(match_id, seat_id, self._rng)
+        self._trust_betrayal_brain.bind(
+            match_id,
+            seat_id,
+            self._rng,
+            archetype=self.config.get("archetype") if isinstance(self.config.get("archetype"), str) else None,
+        )
 
     async def unbind(self) -> None:
         await self._cancel_active_task()
@@ -456,6 +464,10 @@ class RuleBotSeatAdapter:
                 candidates.append(primary)
         elif packet.view.game_id == "werewolf":
             primary = self._werewolf_brain.decide(packet)
+            if primary is not None:
+                candidates.append(primary)
+        elif packet.view.game_id == "trust_betrayal":
+            primary = self._trust_betrayal_brain.decide(packet)
             if primary is not None:
                 candidates.append(primary)
 
