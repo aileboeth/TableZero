@@ -292,6 +292,10 @@ function buildNightCloseBeat(round: number, nextId: () => number): ModeratorBeat
 
 /** Announcements worth seeing even late; the rest (wake calls, vote calls) only matter in the moment. */
 const MAJOR_BEATS = new Set([
+  "wolf_result",
+  "guard_result",
+  "seer_result",
+  "witch_result",
   "dawn_death",
   "dawn_peace",
   "vote_result",
@@ -311,7 +315,7 @@ function trimBacklog(queue: ModeratorBeat[]): ModeratorBeat[] {
   if (queue.length <= 3) return queue;
   const [head, ...rest] = queue;
   const kept = rest.filter((b, i) => MAJOR_BEATS.has(b.kind) || i === rest.length - 1);
-  return [head, ...kept.slice(-5)];
+  return [head, ...kept.slice(-8)];
 }
 
 interface SnapshotCursor {
@@ -643,6 +647,120 @@ export function useWerewolfDirector({
               voteBreakdown: sheriffBd,
             });
           }
+          break;
+        }
+        case "werewolf.wolf_kill_locked": {
+          if (!god) break;
+          const evRound = Number(p.round ?? ev.round_no ?? round) || round;
+          const tgt = p.target ? String(p.target) : null;
+          const tgtUi = tgt ? fmtSeat(view, seats, tgt) : "";
+          const tgtTts = tgt ? seatNumberTts(view, seats, tgt) : "";
+          incoming.push({
+            id: nextId(),
+            kind: "wolf_result",
+            kicker: `第 ${evRound} 夜 · 上帝视角`,
+            title: tgt ? `狼刀锁定 ${tgtUi}` : "狼队今夜空刀",
+            subtitle: tgt ? `狼人阵营决定今夜袭击 ${tgtUi}` : "狼队商议后决定今夜不落刀",
+            icon: "werewolf",
+            tone: "wolf",
+            durationMs: 2400,
+            sfx: "slash",
+            tts: tgt ? `狼人锁定今晚袭击${tgtTts}。` : "狼人今晚选择空刀。",
+            focusSeats: tgt ? [tgt] : [],
+            round: evRound,
+          });
+          break;
+        }
+        case "werewolf.guard_protected": {
+          if (!god) break;
+          const evRound = Number(p.round ?? ev.round_no ?? round) || round;
+          const gSid = String(ev.actor_seat_id ?? "");
+          const gUi = fmtSeat(view, seats, gSid);
+          const tgt = p.target ? String(p.target) : null;
+          const tgtUi = tgt ? fmtSeat(view, seats, tgt) : "";
+          const tgtTts = tgt ? seatNumberTts(view, seats, tgt) : "";
+          incoming.push({
+            id: nextId(),
+            kind: "guard_result",
+            kicker: `第 ${evRound} 夜 · 守卫行动`,
+            title: tgt ? `守卫守护 ${tgtUi}` : "守卫今夜空守",
+            subtitle: tgt ? `${gUi} 举盾守护了 ${tgtUi}` : `${gUi} 选择今夜不守护任何人`,
+            icon: "guard",
+            tone: "guard",
+            durationMs: 2600,
+            sfx: "stamp",
+            tts: tgt ? `守卫今晚守护了${tgtTts}。` : "守卫今晚选择空守。",
+            focusSeats: [gSid, tgt].filter(Boolean) as string[],
+            round: evRound,
+          });
+          break;
+        }
+        case "werewolf.seer_result": {
+          if (!god) break;
+          const evRound = Number(p.round ?? ev.round_no ?? round) || round;
+          const sSid = String(ev.actor_seat_id ?? "");
+          const sUi = fmtSeat(view, seats, sSid);
+          const tgt = p.target ? String(p.target) : "";
+          const tgtUi = fmtSeat(view, seats, tgt);
+          const tgtTts = seatNumberTts(view, seats, tgt);
+          const isWolf = p.result === "werewolf";
+          incoming.push({
+            id: nextId(),
+            kind: "seer_result",
+            kicker: `第 ${evRound} 夜 · 预言家查验`,
+            title: `查验 ${tgtUi} · ${isWolf ? "查杀（狼人）" : "金水（好人）"}`,
+            subtitle: `${sUi} 查验了 ${tgtUi}，结果为${isWolf ? "狼人阵营（查杀）" : "好人阵营（金水）"}`,
+            icon: "seer",
+            tone: isWolf ? "danger" : "seer",
+            durationMs: 3200,
+            sfx: isWolf ? "siren" : "chord",
+            tts: `预言家查验了${tgtTts}，结果是${isWolf ? "查杀，狼人" : "金水，好人"}。`,
+            focusSeats: [sSid, tgt].filter(Boolean),
+            round: evRound,
+          });
+          break;
+        }
+        case "werewolf.witch_acted": {
+          if (!god) break;
+          const evRound = Number(p.round ?? ev.round_no ?? round) || round;
+          const wSid = String(ev.actor_seat_id ?? "");
+          const wUi = fmtSeat(view, seats, wSid);
+          const wAct = String(p.action ?? "pass");
+          const tgt = p.target ? String(p.target) : null;
+          const tgtUi = tgt ? fmtSeat(view, seats, tgt) : "";
+          const tgtTts = tgt ? seatNumberTts(view, seats, tgt) : "";
+          let title = "女巫今夜未用药";
+          let subtitle = `${wUi} 选择保留药水不使用`;
+          let tts = "女巫今夜选择不使用药水。";
+          let tone: BeatTone = "witch";
+          let sfx: SfxName = "step";
+          if (wAct === "save" && tgt) {
+            title = `女巫解药救下 ${tgtUi}`;
+            subtitle = `${wUi} 使用解药救活了今晚被刀的 ${tgtUi}（银水）`;
+            tts = `女巫使用解药，救活了${tgtTts}。`;
+            tone = "live";
+            sfx = "chord";
+          } else if (wAct === "poison" && tgt) {
+            title = `女巫毒药毒杀 ${tgtUi}`;
+            subtitle = `${wUi} 对 ${tgtUi} 洒下了致命毒药`;
+            tts = `女巫使用毒药，毒杀了${tgtTts}。`;
+            tone = "danger";
+            sfx = "slash";
+          }
+          incoming.push({
+            id: nextId(),
+            kind: "witch_result",
+            kicker: `第 ${evRound} 夜 · 女巫用药`,
+            title,
+            subtitle,
+            icon: "witch",
+            tone,
+            durationMs: 3200,
+            sfx,
+            tts,
+            focusSeats: [wSid, tgt].filter(Boolean) as string[],
+            round: evRound,
+          });
           break;
         }
         case "werewolf.dawn_announced": {

@@ -895,6 +895,7 @@ function HandoffDialog({ seat, matchId, onClose }: { seat: SeatInfo | null; matc
           uid="handoff"
           value={apiCfg}
           vaultKeys={keys.map((k) => k.key_ref)}
+          vaultKeyEntries={keys}
           onChange={(p) => setApiCfg((c) => ({ ...c, ...p }))}
           onModelChange={(model) => {
             setApiCfg((c) => ({ ...c, model }));
@@ -917,8 +918,11 @@ function HandoffDialog({ seat, matchId, onClose }: { seat: SeatInfo | null; matc
               adapter_config.provider = apiCfg.provider;
               if (apiCfg.model.trim()) adapter_config.model = apiCfg.model.trim();
               if (apiCfg.base_url.trim()) adapter_config.base_url = apiCfg.base_url.trim();
-              if (apiCfg.key_ref) adapter_config.api_key_ref = apiCfg.key_ref;
-              if (apiCfg.inline_key.trim()) adapter_config.inline_api_key = apiCfg.inline_key.trim();
+              if (apiCfg.inline_key.trim()) {
+                adapter_config.inline_api_key = apiCfg.inline_key.trim();
+              } else if (apiCfg.key_ref) {
+                adapter_config.api_key_ref = apiCfg.key_ref;
+              }
               if (apiCfg.reasoning_effort && apiCfg.reasoning_effort !== "default") {
                 adapter_config.reasoning_effort = apiCfg.reasoning_effort;
               }

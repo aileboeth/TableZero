@@ -90,12 +90,14 @@ class KeyVaultProtocol(Protocol):
     def set_key(
         self,
         key_name: str,
-        api_key: str,
+        api_key: str = "",
         *,
         persist_env_local: bool = False,
         persist_local: bool = False,
+        provider: str | None = None,
+        base_url: str | None = None,
     ) -> str:
-        """Store raw key and return masked preview (e.g. 'xai-****8a3f')."""
+        """Store raw key (and optional provider/base_url metadata) and return masked preview."""
         ...
 
     def get_key(self, key_ref: str) -> str | None:

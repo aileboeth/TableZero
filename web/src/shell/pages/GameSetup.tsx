@@ -2,11 +2,11 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, errorText } from "../api/client";
 import { useManifest } from "../api/hooks";
-import type { AdapterType, LineupPreset, LineupSeatTemplate, MatchSummary, ModelPreset, SeatInfo, SeatPromptBundle } from "../api/types";
+import type { AdapterType, LineupPreset, LineupSeatTemplate, MatchSummary, ModelPreset, SeatInfo, SeatPromptBundle, VaultKey } from "../api/types";
 import { brandMeta, CUSTOM_BRAND_ID, useModelPresets } from "../api/modelPresets";
 import { ADAPTERS, BRAND_PRESETS, PALETTE, SEAT_NAMES, adapterMeta, botDelay, brandNameFromModel, isPlaceholderName, uniqueName, type BrandPreset } from "../constants";
 import { PromptsDialog } from "../panels/PromptsDialog";
-import { KeysButton, useVaultKeys } from "../panels/KeysDialog";
+import { depositInlineKeyToVault, KeysDialog, LINEUPS_SYNC_EVENT, notifyLineupsChanged, useVaultKeys, type VaultDialogTab } from "../panels/KeysDialog";
 import { go, rememberSeatTokens } from "../router";
 import { getStage, type BotArchetypeOption } from "../stage/registry";
 import { Avatar, useToast } from "../ui/kit";
@@ -310,6 +310,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
   // delete is two-step: the first click arms the button for a few seconds
   const [confirmDelId, setConfirmDelId] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const [vaultModal, setVaultModal] = useState<{ tab: VaultDialogTab; brand?: string } | null>(null);
   const renameCancelRef = useRef(false);
   useEffect(() => {
     if (!confirmDelId) return;
@@ -317,22 +318,27 @@ export function GameSetup({ gameId }: { gameId: string }) {
     return () => clearTimeout(t);
   }, [confirmDelId]);
 
-  // Fetch server-persisted lineup templates on mount
+  // Fetch server-persisted lineup templates on mount + stay synced with KeysDialog
   useEffect(() => {
     let alive = true;
-    api
-      .god<{ lineups: LineupPreset[] }>("GET", "/api/v1/god/lineups")
-      .then((res) => {
-        if (!alive) return;
-        const clean = (res.lineups ?? []).map(sanitizeLineupPreset).filter((x): x is LineupPreset => x !== null);
-        setLineups(clean);
-        saveCachedLineups(clean);
-      })
-      .catch(() => {
-        /* graceful fallback to tz.lineups.cache.v1 */
-      });
+    const loadLineups = () => {
+      api
+        .god<{ lineups: LineupPreset[] }>("GET", "/api/v1/god/lineups")
+        .then((res) => {
+          if (!alive) return;
+          const clean = (res.lineups ?? []).map(sanitizeLineupPreset).filter((x): x is LineupPreset => x !== null);
+          setLineups(clean);
+          saveCachedLineups(clean);
+        })
+        .catch(() => {
+          /* graceful fallback to tz.lineups.cache.v1 */
+        });
+    };
+    loadLineups();
+    window.addEventListener(LINEUPS_SYNC_EVENT, loadLineups);
     return () => {
       alive = false;
+      window.removeEventListener(LINEUPS_SYNC_EVENT, loadLineups);
     };
   }, []);
 
@@ -531,6 +537,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
       setTplName("");
       setTplNote("");
       setSaveOpen(false);
+      notifyLineupsChanged();
       toast(`已保存方案模板「${name}」`);
       if (hasInlineKey) {
         toast("临时粘贴的 Key 不会写入模板，建议存入密钥库后绑定 key_ref");
@@ -612,6 +619,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
         return next;
       });
       if (activeLineupId === lp.id) setActiveLineupId(null);
+      notifyLineupsChanged();
       toast(`已删除方案「${lp.name}」`);
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
@@ -736,7 +744,9 @@ export function GameSetup({ gameId }: { gameId: string }) {
           <div className="row between" style={{ marginBottom: 30 }}>
             <Btn onClick={() => go({ name: "lobby" })}>← 返回大厅</Btn>
             <div className="row" style={{ gap: 10 }}>
-              <KeysButton size="sm" />
+              <Btn size="sm" onClick={() => setVaultModal({ tab: "keys" })}>
+                密钥与模板
+              </Btn>
               <span className="pill mono">
                 {gameId} · v{m?.version}
               </span>
@@ -1168,7 +1178,9 @@ export function GameSetup({ gameId }: { gameId: string }) {
                               await deleteModelPreset(id);
                               setSeats((cur) => cur.map((seat) => (seat.model_preset_id === id ? { ...seat, model_preset_id: null } : seat)));
                             }}
+                            onManageBrand={(brandId) => setVaultModal({ tab: "models", brand: brandId })}
                             vaultKeys={keys.map((k) => k.key_ref)}
+                            vaultKeyEntries={keys}
                             botArchetypes={stage?.botArchetypes}
                           />
                         </motion.div>
@@ -1200,6 +1212,13 @@ export function GameSetup({ gameId }: { gameId: string }) {
           </Btn>
         </div>
       </motion.div>
+
+      <KeysDialog
+        open={!!vaultModal}
+        onClose={() => setVaultModal(null)}
+        initialTab={vaultModal?.tab ?? "keys"}
+        initialBrand={vaultModal?.brand}
+      />
 
       {created && (
         <PromptsDialog
@@ -1271,7 +1290,9 @@ function SeatEditor({
   onApplyModelPreset,
   onSaveModelPreset,
   onDeleteModelPreset,
+  onManageBrand,
   vaultKeys,
+  vaultKeyEntries,
   botArchetypes,
 }: {
   s: SeatDraft;
@@ -1284,7 +1305,9 @@ function SeatEditor({
   onApplyModelPreset: (mp: ModelPreset) => void;
   onSaveModelPreset: (payload: { id?: string; brand: string; name: string; description?: string; seat: LineupSeatTemplate }) => Promise<ModelPreset>;
   onDeleteModelPreset: (id: string) => Promise<void>;
+  onManageBrand: (brandId: string) => void;
   vaultKeys: string[];
+  vaultKeyEntries: VaultKey[];
   botArchetypes?: readonly BotArchetypeOption[];
 }) {
   const toast = useToast();
@@ -1334,7 +1357,20 @@ function SeatEditor({
     if (!targetName || savingSlot) return;
     setSavingSlot(true);
     try {
-      const seatTpl = draftToTemplate({ ...s, brand: effectiveBrand });
+      let effectiveKeyRef = s.key_ref.trim();
+      let autoDeposited = false;
+      if (s.adapter_type === "api_hosted" && !effectiveKeyRef && s.inline_key.trim()) {
+        effectiveKeyRef = await depositInlineKeyToVault({
+          inlineKey: s.inline_key,
+          provider: s.provider,
+          baseUrl: s.base_url,
+          existingKeys: vaultKeyEntries,
+          fallbackBrand: effectiveBrand,
+        });
+        patch({ key_ref: effectiveKeyRef, inline_key: "" });
+        autoDeposited = true;
+      }
+      const seatTpl = draftToTemplate({ ...s, brand: effectiveBrand, key_ref: effectiveKeyRef });
       const targetId = overwritePreset ? overwritePreset.id : existingSlotByName?.id;
       const saved = await onSaveModelPreset({
         id: targetId,
@@ -1345,10 +1381,13 @@ function SeatEditor({
       });
       setSlotName("");
       setSaveSlotOpen(false);
-      toast(targetId ? `已更新 ${effectiveBrandMeta.display_name} 模板「${saved.name}」` : `已存入 ${effectiveBrandMeta.display_name} 模板「${saved.name}」`);
-      if (s.adapter_type === "api_hosted" && s.inline_key.trim()) {
-        toast("临时粘贴的 Key 不会写入模板，请先在右上角「密钥库」永久存好并绑定");
-      }
+      toast(
+        autoDeposited
+          ? `已自动存入密钥 ${effectiveKeyRef} 并保存 ${effectiveBrandMeta.display_name} 模板「${saved.name}」`
+          : targetId
+            ? `已更新 ${effectiveBrandMeta.display_name} 模板「${saved.name}」`
+            : `已存入 ${effectiveBrandMeta.display_name} 模板「${saved.name}」`,
+      );
     } catch (e) {
       toast(errorText(e), "err");
     } finally {
@@ -1643,6 +1682,23 @@ function SeatEditor({
           )}
           <button
             type="button"
+            onClick={() => onManageBrand(effectiveBrand)}
+            title={`在密钥与模板库中查看/管理「${effectiveBrandMeta.display_name}」的全部模板`}
+            style={{
+              border: "1px solid var(--line)",
+              background: "#ffffff",
+              color: "var(--tx-2)",
+              borderRadius: 7,
+              height: 22,
+              padding: "0 7px",
+              fontSize: 11,
+              cursor: "pointer",
+            }}
+          >
+            管理
+          </button>
+          <button
+            type="button"
             onClick={() => {
               setSaveSlotOpen((v) => {
                 const next = !v;
@@ -1750,6 +1806,8 @@ function SeatEditor({
                 total_turn_timeout_sec: s.total_turn_timeout_sec,
               }}
               vaultKeys={vaultKeys}
+              vaultKeyEntries={vaultKeyEntries}
+              hideLocalPresets
               modelHint={brand?.model_hint}
               onChange={(v) => patch(v)}
               onModelChange={(model) => patchModel({ model })}

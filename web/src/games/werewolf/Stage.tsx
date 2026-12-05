@@ -117,15 +117,162 @@ const WEREWOLF_GLOSSARY: readonly { term: string; desc: string }[] = [
   { term: "查杀", desc: "预言家夜里查验确认的狼人（如「4号查杀」）。" },
   { term: "银水", desc: "女巫用解药救活的玩家，大概率是好人，偶有狼人自刀骗药。" },
   { term: "铜水", desc: "守卫成功守住、替其挡下狼刀的玩家。" },
-  { term: "悍跳", desc: "狼人假冒预言家抢身份、乱发假金水或假查杀搅局。" },
-  { term: "反水", desc: "收到某人发的金水但不认他，反手把票投给他。" },
-  { term: "表水", desc: "在台上发言盘逻辑、自证清白，让好人相信自己。" },
-  { term: "归票", desc: "号召全场集中投票给同一目标，通常由警长末置位拍板。" },
-  { term: "退水", desc: "警长竞选中途主动退出上警，回到警下参与投票。" },
+  { term: "警徽流", desc: "预言家提前约定「明天查谁、用警徽飞向传递查验结果」的暗号。" },
+  { term: "首置位", desc: "本轮第一个发言的位置，信息最少但能定调带节奏。" },
+  { term: "末置位", desc: "本轮最后一个发言的位置，信息最全，常负责总结归票。" },
+  { term: "闭眼民", desc: "没有夜间技能、全程闭眼的普通平民，只能靠听发言推理。" },
+  { term: "平安夜", desc: "昨夜无人出局，通常是女巫用解药救人、守卫守中或狼人空刀。" },
+  { term: "深水狼", desc: "伪装成好人、低调潜伏在好人阵营里不易被发现的狼人。" },
+  { term: "悍跳", desc: "狼人假冒预言家抢身份、发假金水或假查杀搅局。" },
+  { term: "裸跳", desc: "在没人逼迫时直接亮出神职身份（如女巫、猎人明牌站台）。" },
+  { term: "起跳", desc: "亮明自己是神职身份（多指预言家跳出来报查验）。" },
+  { term: "真预", desc: "真正的预言家（相对悍跳假预言家而言）。" },
+  { term: "假预", desc: "狼人假扮的悍跳预言家。" },
+  { term: "警徽", desc: "警长的身份标志，放逐投票时计 1.5 票并决定发言顺序。" },
+  { term: "警上", desc: "报名参与警长竞选的玩家群体。" },
+  { term: "警下", desc: "没有上警、握有警长选举投票权的玩家群体。" },
+  { term: "反水", desc: "收到某人发的金水但不认他，反手怀疑或投票给他。" },
+  { term: "表水", desc: "发言盘逻辑、亮视角自证清白，让好人相信自己。" },
+  { term: "划水", desc: "发言空泛、不给视角或回避表态，敷衍过关。" },
+  { term: "归票", desc: "号召全场集中把放逐票投给同一目标。" },
+  { term: "退水", desc: "警长竞选中途主动退选，回到警下参与投票。" },
   { term: "倒钩", desc: "狼人故意站边真预言家、甚至踩队友，以换取好人信任。" },
+  { term: "冲锋", desc: "狼人高调站边悍跳狼队友、猛踩真预言家带节奏。" },
+  { term: "抗推", desc: "被狼人借势污蔑、替狼人挡刀被好人误投出局的玩家。" },
+  { term: "狼坑", desc: "推理出的狼人席位名单（如「狼坑在 1、4」）。" },
+  { term: "排坑", desc: "逐一排除好人身份、锁定剩余狼人位置的推理过程。" },
+  { term: "自刀", desc: "狼人故意刀自己人，用来骗女巫解药或博取银水信任。" },
+  { term: "自爆", desc: "狼人白天直接亮明狼身份自杀，强行中止发言立即入夜。" },
+  { term: "站边", desc: "在两个对跳预言家中表态相信哪一方。" },
   { term: "奶穿", desc: "同守同救：守卫守护与女巫解药同时落在刀口上反而致死。" },
-  { term: "屠边 / 屠城", desc: "屠边指神职或平民任意一边全灭即狼胜；屠城需好人全灭。" },
+  { term: "双死", desc: "同一夜有两名玩家倒牌（通常是狼刀 + 女巫毒药，或奶穿）。" },
+  { term: "屠边", desc: "神职全部出局或平民全部出局即判狼人获胜。" },
+  { term: "屠城", desc: "必须所有好人（神职 + 平民）全部出局才判狼人获胜。" },
 ];
+
+const GLOSSARY_MAP = new Map(WEREWOLF_GLOSSARY.map((g) => [g.term, g.desc]));
+const GLOSSARY_TERMS_SORTED = [...WEREWOLF_GLOSSARY]
+  .map((g) => g.term)
+  .sort((a, b) => b.length - a.length);
+const GLOSSARY_REGEX = new RegExp(
+  `(${GLOSSARY_TERMS_SORTED.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`,
+  "g",
+);
+
+function extractJargonMatches(text: string, limit = 6): Array<{ term: string; desc: string }> {
+  if (!text) return [];
+  const found: Array<{ term: string; desc: string }> = [];
+  const seen = new Set<string>();
+  GLOSSARY_REGEX.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = GLOSSARY_REGEX.exec(text)) !== null) {
+    const term = m[1];
+    if (seen.has(term)) continue;
+    const desc = GLOSSARY_MAP.get(term);
+    if (!desc) continue;
+    seen.add(term);
+    found.push({ term, desc });
+    if (found.length >= limit) break;
+  }
+  return found;
+}
+
+function JargonWord({ term, desc }: { term: string; desc: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span
+      style={{ position: "relative", display: "inline" }}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onClick={(e) => {
+        e.stopPropagation();
+        setOpen((v) => !v);
+      }}
+    >
+      <span
+        title={`${term}：${desc}`}
+        style={{
+          borderBottom: "1.5px dotted #c58b32",
+          background: open ? "rgba(217, 119, 87, 0.12)" : "rgba(197, 139, 50, 0.07)",
+          borderRadius: 3,
+          padding: "0 1px",
+          cursor: "help",
+          transition: "background 0.15s",
+        }}
+      >
+        {term}
+      </span>
+      {open && (
+        <span
+          role="tooltip"
+          style={{
+            position: "absolute",
+            left: "50%",
+            bottom: "calc(100% + 6px)",
+            transform: "translateX(-50%)",
+            zIndex: 35,
+            width: "max-content",
+            maxWidth: 230,
+            padding: "6px 9px",
+            borderRadius: 9,
+            background: "#262522",
+            color: "#faf9f5",
+            fontSize: 11.5,
+            lineHeight: 1.5,
+            boxShadow: "0 8px 24px rgba(0,0,0,0.22)",
+            pointerEvents: "none",
+            whiteSpace: "normal",
+            textAlign: "left",
+          }}
+        >
+          <b style={{ color: "#f3c57b", marginRight: 4 }}>{term}</b>
+          {desc}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function AnnotatedText({ text, enabled = true }: { text: string; enabled?: boolean }) {
+  if (!enabled || !text) return <>{text}</>;
+  const parts = text.split(GLOSSARY_REGEX);
+  if (parts.length <= 1) return <>{text}</>;
+  return (
+    <>
+      {parts.map((part, idx) => {
+        const desc = GLOSSARY_MAP.get(part);
+        return desc ? <JargonWord key={idx} term={part} desc={desc} /> : <span key={idx}>{part}</span>;
+      })}
+    </>
+  );
+}
+
+function JargonFootnote({ text, enabled = true }: { text: string; enabled?: boolean }) {
+  const items = useMemo(() => (enabled ? extractJargonMatches(text, 6) : []), [text, enabled]);
+  if (!items.length) return null;
+  return (
+    <div
+      style={{
+        marginTop: 7,
+        padding: "5px 9px",
+        borderRadius: 8,
+        background: "#faf7f0",
+        border: "1px dashed #e2d4b7",
+        fontSize: 11.5,
+        lineHeight: 1.55,
+        color: "var(--tx-2)",
+      }}
+    >
+      <span style={{ color: "#9c6d23", fontWeight: 600, marginRight: 6 }}>术语注</span>
+      {items.map((it, idx) => (
+        <span key={it.term}>
+          {idx > 0 && <span style={{ margin: "0 6px", opacity: 0.45 }}>·</span>}
+          <b style={{ color: "var(--tx-0)", fontWeight: 600 }}>{it.term}</b>：{it.desc.replace(/。$/, "")}
+        </span>
+      ))}
+    </div>
+  );
+}
 
 export function WerewolfStage(props: StageProps) {
   const { view, seats, viewer, focusSeat, onFocusSeat } = props;
@@ -1024,6 +1171,7 @@ export function WerewolfStage(props: StageProps) {
               ) : (
                 <LiveRoundStream
                   view={view}
+                  events={props.events}
                   seats={seats}
                   seatMap={seatMap}
                   god={god}
@@ -1033,6 +1181,7 @@ export function WerewolfStage(props: StageProps) {
                   thoughtByKey={thoughtByUtteranceKey}
                   tonightWolfChats={tonightWolfChats}
                   wolfThoughtMap={wolfThoughtMap}
+                  thoughts={thoughts}
                   roundFilter={roundFilter}
                   focusSeat={focusSeat}
                   isNight={isNight}
@@ -1634,8 +1783,9 @@ function ActiveSpotlightHero({
               <span>第 {lastSp.round} 轮</span>
             </div>
             <div style={{ fontSize: 13.5, lineHeight: 1.65, color: "var(--tx-0)", whiteSpace: "pre-wrap" }}>
-              {lastSp.text}
+              <AnnotatedText text={lastSp.text} />
             </div>
+            <JargonFootnote text={lastSp.text} />
           </div>
         ) : (
           <div className="muted" style={{ fontSize: 12.5 }}>
@@ -1849,7 +1999,10 @@ function ActiveSpotlightHero({
                 </span>
               )}
             </div>
-            <div style={{ fontSize: 13.5, lineHeight: 1.65, color: "var(--tx-0)" }}>{latestWolfChat.message}</div>
+            <div style={{ fontSize: 13.5, lineHeight: 1.65, color: "var(--tx-0)" }}>
+              <AnnotatedText text={latestWolfChat.message} />
+            </div>
+            <JargonFootnote text={latestWolfChat.message} />
             {latestWolfInner && (
               <CollapsibleOS text={latestWolfInner} open={heroOsOpen} onToggle={onToggleHeroOs} />
             )}
@@ -2144,8 +2297,9 @@ function ActiveSpotlightHero({
             </div>
           </div>
           <div style={{ fontSize: 14, lineHeight: 1.7, color: "var(--tx-0)", whiteSpace: "pre-wrap" }}>
-            {latestRoundUtterance.text}
+            <AnnotatedText text={latestRoundUtterance.text} />
           </div>
+          <JargonFootnote text={latestRoundUtterance.text} />
           {god && featuredOs && (
             <CollapsibleOS text={featuredOs} open={heroOsOpen} onToggle={onToggleHeroOs} />
           )}
@@ -2228,6 +2382,7 @@ function CollapsibleOS({
 /* ───────────── Tab 1: 本轮实况 (Clean Chronological Editorial Feed) ───────────── */
 function LiveRoundStream({
   view,
+  events,
   seats,
   seatMap,
   god,
@@ -2237,11 +2392,13 @@ function LiveRoundStream({
   thoughtByKey,
   tonightWolfChats,
   wolfThoughtMap,
+  thoughts,
   roundFilter,
   focusSeat,
   isNight,
 }: {
   view: ViewProjection;
+  events: StageProps["events"];
   seats: SeatInfo[];
   seatMap: Map<string, SeatInfo>;
   god: boolean;
@@ -2251,6 +2408,7 @@ function LiveRoundStream({
   thoughtByKey: Map<string, string>;
   tonightWolfChats: any[];
   wolfThoughtMap: Map<number, string>;
+  thoughts: Thought[];
   roundFilter: "current" | "all";
   focusSeat: string | null;
   isNight: boolean;
@@ -2273,6 +2431,84 @@ function LiveRoundStream({
       exploded?: boolean;
       orderVal: number;
     }> = [];
+
+    // Include God-view night actions (Wolf kill, Guard protect, Seer check, Witch potion) in the live round feed!
+    if (god) {
+      for (const ev of events) {
+        const evRound = Number(ev.payload?.round ?? ev.round_no ?? 1) || 1;
+        if (roundFilter === "current" && evRound !== curRound) continue;
+        const p = ev.payload ?? {};
+        const actor = String(ev.actor_seat_id ?? p.seat_id ?? "");
+        const findNightThought = (sid: string, phasePat: RegExp) =>
+          thoughts.find((t) => t.seat_id === sid && t.round_no === evRound && phasePat.test(t.phase_id))?.inner_thought;
+
+        if (ev.event_type === "werewolf.seer_result" && actor) {
+          const tgt = p.target ? String(p.target) : "";
+          const isWolf = p.result === "werewolf";
+          base.push({
+            key: `ev-seer-${ev.event_seq}`,
+            round: evRound,
+            seat_id: actor,
+            tagLabel: `第${evRound}夜 · 预言查验`,
+            tagTone: isWolf ? "danger" : "info",
+            meta: isWolf ? "查杀（狼人）" : "金水（好人）",
+            text: `查验了 ${fmtSeat(view, seats, tgt)}，验出身份为：${isWolf ? "查杀（狼人阵营）" : "金水（好人阵营）"}。`,
+            inner: findNightThought(actor, /night_seer/),
+            orderVal: ev.event_seq,
+          });
+        } else if (ev.event_type === "werewolf.witch_acted" && actor) {
+          const act = String(p.action ?? "pass");
+          const tgt = p.target ? String(p.target) : null;
+          const meta = act === "save" ? "使用解药" : act === "poison" ? "使用毒药" : "未用药";
+          const text =
+            act === "save" && tgt
+              ? `使用解药救活了今夜被刀的 ${fmtSeat(view, seats, tgt)}（银水）。`
+              : act === "poison" && tgt
+                ? `对 ${fmtSeat(view, seats, tgt)} 使用了毒药。`
+                : "今夜选择保留药水不使用。";
+          base.push({
+            key: `ev-witch-${ev.event_seq}`,
+            round: evRound,
+            seat_id: actor,
+            tagLabel: `第${evRound}夜 · 女巫用药`,
+            tagTone: act === "poison" ? "danger" : "vio",
+            meta,
+            text,
+            inner: findNightThought(actor, /night_witch/),
+            orderVal: ev.event_seq,
+          });
+        } else if (ev.event_type === "werewolf.guard_protected" && actor) {
+          const tgt = p.target ? String(p.target) : null;
+          base.push({
+            key: `ev-guard-${ev.event_seq}`,
+            round: evRound,
+            seat_id: actor,
+            tagLabel: `第${evRound}夜 · 守卫守护`,
+            tagTone: "live",
+            meta: tgt ? `守护 ${seatNo(view, seats, tgt)}号` : "空守",
+            text: tgt ? `今夜举盾守护了 ${fmtSeat(view, seats, tgt)}。` : "今夜选择空守。",
+            inner: findNightThought(actor, /night_guard/),
+            orderVal: ev.event_seq,
+          });
+        } else if (ev.event_type === "werewolf.wolf_kill_locked") {
+          const tgt = p.target ? String(p.target) : null;
+          const firstWolf = Object.keys(p.votes ?? {})[0] ?? actor;
+          if (firstWolf) {
+            base.push({
+              key: `ev-wkill-${ev.event_seq}`,
+              round: evRound,
+              seat_id: firstWolf,
+              tagLabel: `第${evRound}夜 · 狼刀锁定`,
+              tagTone: "danger",
+              meta: tgt ? `落刀 ${seatNo(view, seats, tgt)}号` : "空刀",
+              text: tgt ? `狼队今晚锁定袭击 ${fmtSeat(view, seats, tgt)}。` : "狼队今晚选择空刀。",
+              isWolf: true,
+              orderVal: ev.event_seq,
+            });
+          }
+        }
+      }
+    }
 
     // Include tonight's wolf chats at top when God view is in night (or viewing all)
     if (god && isNight && tonightWolfChats.length > 0) {
@@ -2317,7 +2553,7 @@ function LiveRoundStream({
 
     const filtered = focusSeat ? base.filter((x) => x.seat_id === focusSeat) : base;
     return filtered.sort((a, b) => b.orderVal - a.orderVal);
-  }, [god, isNight, tonightWolfChats, curRound, wolfThoughtMap, utterances, roundFilter, focusSeat, thoughtByKey, view, seats]);
+  }, [god, events, thoughts, isNight, tonightWolfChats, curRound, wolfThoughtMap, utterances, roundFilter, focusSeat, thoughtByKey, view, seats]);
 
   if (!list.length) {
     return (
@@ -2387,7 +2623,7 @@ function LiveRoundStream({
                 whiteSpace: "pre-wrap",
               }}
             >
-              {item.text}
+              <AnnotatedText text={item.text} />
             </div>
 
             {god && showOS && item.inner && (

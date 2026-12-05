@@ -288,6 +288,15 @@ export interface SeatPromptBundle {
 export type ApiProviderKind = "openai_compatible" | "anthropic" | "gemini";
 export type ReasoningEffortKind = "default" | "none" | "low" | "medium" | "high";
 
+export interface VaultKey {
+  key_ref: string;
+  name: string;
+  masked: string;
+  source: string;
+  provider?: ApiProviderKind | "";
+  base_url?: string;
+}
+
 export interface LineupSeatTemplate {
   display_name: string;
   avatar_color: string;

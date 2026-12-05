@@ -626,7 +626,11 @@ def _mount_spa_routes(app: FastAPI, cfg: Settings) -> None:
                 html_text = html_text.replace("</head>", f"{inject}</head>", 1)
             else:
                 html_text = inject + html_text
-        return HTMLResponse(content=html_text, status_code=200)
+        return HTMLResponse(
+            content=html_text,
+            status_code=200,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/", include_in_schema=False)
     async def spa_root(request: Request) -> Response:

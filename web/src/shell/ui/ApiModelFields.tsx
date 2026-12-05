@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText } from "../api/client";
-import type { ApiProviderKind, ReasoningEffortKind } from "../api/types";
+import type { ApiProviderKind, ReasoningEffortKind, VaultKey } from "../api/types";
 import { useToast } from "./kit";
 import { Btn, Chip, spring } from "./motion";
 
@@ -52,6 +52,7 @@ export interface SavedEndpoint {
 
 const EP_STORAGE_KEY = "tz.api.endpoints.v1";
 const EP_SYNC_EVENT = "tz:api-endpoints-changed";
+const VAULT_KEYS_SYNC_EVENT = "tz:vault-keys-changed";
 const MAX_SAVED_ENDPOINTS = 12;
 const MODEL_CACHE = new Map<string, DiscoveredModel[]>();
 
@@ -187,14 +188,20 @@ export function ApiModelFields({
   uid,
   value,
   vaultKeys,
+  vaultKeyEntries,
   modelHint,
+  inlineKeyPlaceholder,
+  hideLocalPresets = false,
   onChange,
   onModelChange,
 }: {
   uid: string | number;
   value: ApiModelFieldsValue;
   vaultKeys: string[];
+  vaultKeyEntries?: VaultKey[];
   modelHint?: string;
+  inlineKeyPlaceholder?: string;
+  hideLocalPresets?: boolean;
   onChange: (patch: Partial<ApiModelFieldsValue>) => void;
   onModelChange: (model: string) => void;
 }) {
@@ -202,10 +209,22 @@ export function ApiModelFields({
   const [models, setModels] = useState<DiscoveredModel[]>([]);
   const [loading, setLoading] = useState(false);
   const [openList, setOpenList] = useState(false);
+  const [typingFilter, setTypingFilter] = useState(false);
   const [savedEps, setSavedEps] = useState<SavedEndpoint[]>(() => loadSavedEndpoints());
   const boxRef = useRef<HTMLDivElement>(null);
 
-  const cacheKey = `${value.provider}|${value.base_url.trim().replace(/\/+$/, "")}|${value.key_ref}|${value.inline_key ? "inline" : ""}`;
+  const inlineTrim = value.inline_key.trim();
+  const inlineFp = inlineTrim ? `inline:${inlineTrim.length}:${inlineTrim.slice(-4)}` : "";
+  const cacheKey = `${value.provider}|${value.base_url.trim().replace(/\/+$/, "")}|${value.key_ref}|${inlineFp}`;
+
+  // Clear model cache whenever vault keys are added/edited/deleted
+  useEffect(() => {
+    const onVaultChange = () => {
+      MODEL_CACHE.clear();
+    };
+    window.addEventListener(VAULT_KEYS_SYNC_EVENT, onVaultChange);
+    return () => window.removeEventListener(VAULT_KEYS_SYNC_EVENT, onVaultChange);
+  }, []);
 
   // Keep saved profile list synced across multiple seat editors on the same page
   useEffect(() => {
@@ -248,6 +267,7 @@ export function ApiModelFields({
         }
         if (!silent) {
           if (list.length) {
+            setTypingFilter(false);
             setOpenList(true);
             toast(`已获取 ${list.length} 个可用模型`);
           } else {
@@ -291,14 +311,20 @@ export function ApiModelFields({
     return () => window.removeEventListener("mousedown", onDown);
   }, [openList]);
 
+  const currentModelInList = useMemo(() => {
+    const q = value.model.trim().toLowerCase();
+    if (!q || !models.length) return true;
+    return models.some((m) => m.id.toLowerCase() === q);
+  }, [models, value.model]);
+
   const filtered = useMemo(() => {
+    if (!typingFilter) return models;
     const q = value.model.trim().toLowerCase();
     if (!q) return models;
-    // If exact match is already selected, still show all models if user opens dropdown, with matches prioritized
     const exact = models.some((m) => m.id.toLowerCase() === q);
     if (exact) return models;
     return models.filter((m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q));
-  }, [models, value.model]);
+  }, [models, typingFilter, value.model]);
 
   const canSaveProfile = Boolean(value.base_url.trim() || value.key_ref || value.model.trim());
   const curTimeout = typeof value.total_turn_timeout_sec === "number" && Number.isFinite(value.total_turn_timeout_sec) ? value.total_turn_timeout_sec : 0;
@@ -330,75 +356,114 @@ export function ApiModelFields({
             {p === "openai_compatible" ? "OpenAI 兼容" : p === "anthropic" ? "Anthropic" : "Gemini"}
           </Chip>
         ))}
-        <div className="row" style={{ gap: 5, marginLeft: "auto", minWidth: 0 }}>
-          {savedEps.length > 0 && (
-            <select
-              className="select"
-              value=""
-              onChange={(e) => {
-                const picked = savedEps.find((x) => x.id === e.target.value);
-                if (!picked) return;
-                const patch: Partial<ApiModelFieldsValue> = {
-                  provider: picked.provider,
-                  base_url: picked.base_url,
-                  key_ref: picked.key_ref,
-                };
-                if (picked.reasoning_effort !== undefined) patch.reasoning_effort = picked.reasoning_effort;
-                if (picked.total_turn_timeout_sec !== undefined) patch.total_turn_timeout_sec = picked.total_turn_timeout_sec;
-                onChange(patch);
-                if (picked.model) {
-                  onModelChange(picked.model);
-                }
-                toast(`已填入配置：${picked.label}`);
-              }}
-              style={{ maxWidth: 210, height: 28, fontSize: 11.5, padding: "0 24px 0 9px" }}
-              title="一键填入完整单座 API 配置（含服务商、地址、密钥绑定、模型、思考强度与超时）"
-            >
-              <option value="">常用 API 配置…</option>
-              {savedEps.map((ep) => (
-                <option key={ep.id} value={ep.id}>
-                  {ep.label}
-                </option>
-              ))}
-            </select>
-          )}
-          {canSaveProfile && (
-            <Btn
-              size="xs"
-              onClick={saveCurrentProfile}
-              title="将当前单座服务商、URL、密钥引用、模型与推理设置存为常用配置"
-              style={{ height: 28, padding: "0 9px", fontSize: 11.5 }}
-            >
-              存配置
-            </Btn>
-          )}
-        </div>
+        {!hideLocalPresets && (
+          <div className="row" style={{ gap: 5, marginLeft: "auto", minWidth: 0 }}>
+            {savedEps.length > 0 && (
+              <select
+                className="select"
+                value=""
+                onChange={(e) => {
+                  const picked = savedEps.find((x) => x.id === e.target.value);
+                  if (!picked) return;
+                  const patch: Partial<ApiModelFieldsValue> = {
+                    provider: picked.provider,
+                    base_url: picked.base_url,
+                    key_ref: picked.key_ref,
+                  };
+                  if (picked.reasoning_effort !== undefined) patch.reasoning_effort = picked.reasoning_effort;
+                  if (picked.total_turn_timeout_sec !== undefined) patch.total_turn_timeout_sec = picked.total_turn_timeout_sec;
+                  onChange(patch);
+                  if (picked.model) {
+                    onModelChange(picked.model);
+                  }
+                  toast(`已填入配置：${picked.label}`);
+                }}
+                style={{ maxWidth: 210, height: 28, fontSize: 11.5, padding: "0 24px 0 9px" }}
+                title="一键填入完整单座 API 配置（含服务商、地址、密钥绑定、模型、思考强度与超时）"
+              >
+                <option value="">常用 API 配置…</option>
+                {savedEps.map((ep) => (
+                  <option key={ep.id} value={ep.id}>
+                    {ep.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            {canSaveProfile && (
+              <Btn
+                size="xs"
+                onClick={saveCurrentProfile}
+                title="将当前单座服务商、URL、密钥引用、模型与推理设置存为常用配置"
+                style={{ height: 28, padding: "0 9px", fontSize: 11.5 }}
+              >
+                存配置
+              </Btn>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="row" style={{ gap: 8 }}>
-        <select className="select" value={value.key_ref} onChange={(e) => onChange({ key_ref: e.target.value })} style={{ maxWidth: 220 }}>
+        <select
+          className="select"
+          value={value.key_ref}
+          onChange={(e) => {
+            const nextRef = e.target.value;
+            const entry = vaultKeyEntries?.find((k) => k.key_ref === nextRef);
+            const nextPatch: Partial<ApiModelFieldsValue> = { key_ref: nextRef };
+            if (nextRef) {
+              nextPatch.inline_key = "";
+            }
+            if (entry?.base_url && entry.base_url.trim()) {
+              nextPatch.base_url = entry.base_url.trim();
+            }
+            if (entry?.provider && VALID_PROVIDERS.includes(entry.provider as ApiProvider)) {
+              nextPatch.provider = entry.provider as ApiProvider;
+            }
+            onChange(nextPatch);
+          }}
+          style={{ maxWidth: 250 }}
+        >
           <option value="">密钥：自动 / 环境变量</option>
           {value.key_ref && !vaultKeys.includes(value.key_ref) && (
             <option value={value.key_ref}>{value.key_ref}（未在密钥库）</option>
           )}
-          {vaultKeys.map((k) => (
-            <option key={k} value={k}>
-              {k}
-            </option>
-          ))}
+          {vaultKeys.map((k) => {
+            const entry = vaultKeyEntries?.find((x) => x.key_ref === k);
+            let hostTag = "";
+            if (entry?.base_url) {
+              try {
+                hostTag = ` · ${new URL(entry.base_url).host.replace(/^api\./, "")}`;
+              } catch {
+                hostTag = ` · ${entry.base_url.slice(0, 22)}`;
+              }
+            }
+            return (
+              <option key={k} value={k}>
+                {k}
+                {hostTag}
+              </option>
+            );
+          })}
         </select>
         <input
           className="input mono"
           type="password"
-          placeholder="或直接粘贴 Key（仅本次有效）"
+          placeholder={inlineKeyPlaceholder ?? "或直接粘贴 Key（仅本次有效；存模板会自动入库）"}
           value={value.inline_key}
-          onChange={(e) => onChange({ inline_key: e.target.value })}
+          onChange={(e) => {
+            const nextInline = e.target.value;
+            onChange({
+              inline_key: nextInline,
+              ...(nextInline.trim() ? { key_ref: "" } : {}),
+            });
+          }}
           autoComplete="off"
         />
       </div>
       {value.base_url.trim() && !isLoopbackBaseUrl(value.base_url) && !value.key_ref && !value.inline_key.trim() && (
         <div style={{ fontSize: 11.5, color: "var(--warn)", lineHeight: 1.45 }}>
-          自定义接口地址未绑定密钥：开局将去读默认环境变量。建议点右上角「密钥库」永久存好 Key 后在上方下拉框绑定。
+          自定义接口地址未绑定密钥：开局将去读默认环境变量。建议在「密钥与模板」存好接口密钥后在上方下拉框绑定（选择密钥也会自动带出地址）。
         </div>
       )}
 
@@ -418,16 +483,27 @@ export function ApiModelFields({
               className="input mono"
               placeholder={models.length ? `搜索或点选模型（已载入 ${models.length} 个）` : `模型 ID，${modelHint ?? "如 grok-4"}`}
               value={value.model}
-              onFocus={() => models.length > 0 && setOpenList(true)}
+              onFocus={() => {
+                if (models.length > 0) {
+                  setTypingFilter(false);
+                  setOpenList(true);
+                }
+              }}
               onChange={(e) => {
                 onModelChange(e.target.value);
-                if (models.length > 0) setOpenList(true);
+                if (models.length > 0) {
+                  setTypingFilter(true);
+                  setOpenList(true);
+                }
               }}
             />
             {models.length > 0 && (
               <button
                 type="button"
-                onClick={() => setOpenList((v) => !v)}
+                onClick={() => {
+                  setTypingFilter(false);
+                  setOpenList((v) => !v);
+                }}
                 aria-label="展开模型列表"
                 style={{
                   position: "absolute",
@@ -458,7 +534,7 @@ export function ApiModelFields({
         </div>
 
         <AnimatePresence initial={false}>
-          {openList && filtered.length > 0 && (
+          {openList && models.length > 0 && (
             <motion.div
               initial={{ opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: "auto" }}
@@ -469,57 +545,86 @@ export function ApiModelFields({
               <div
                 className="panel scroll"
                 style={{
-                  maxHeight: 196,
+                  maxHeight: 220,
                   padding: 6,
                   borderRadius: 12,
                   background: "#ffffff",
                 }}
               >
+                {!currentModelInList && value.model.trim() && (
+                  <div
+                    style={{
+                      padding: "5px 8px",
+                      marginBottom: 4,
+                      borderRadius: 8,
+                      background: "#fdf6ec",
+                      color: "var(--warn)",
+                      fontSize: 11.5,
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    当前填写的 <span className="mono">{value.model.trim()}</span> 不在该密钥返回的 {models.length} 个模型里（同中转站多个 Key 请核对上方所选密钥）
+                  </div>
+                )}
                 <div className="col" style={{ gap: 2 }}>
-                  {filtered.map((m) => {
-                    const selected = m.id === value.model;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => {
-                          onModelChange(m.id);
-                          setOpenList(false);
-                          if (value.base_url.trim() || value.key_ref) {
-                            rememberApiEndpoint({
-                              provider: value.provider,
-                              base_url: value.base_url,
-                              key_ref: value.key_ref,
-                              model: m.id,
-                              reasoning_effort: value.reasoning_effort ?? "default",
-                              total_turn_timeout_sec: curTimeout,
-                            });
-                          }
-                        }}
-                        className="row between"
-                        style={{
-                          width: "100%",
-                          textAlign: "left",
-                          padding: "7px 10px",
-                          borderRadius: 9,
-                          border: 0,
-                          cursor: "pointer",
-                          background: selected ? "#fbf3ee" : "transparent",
-                          color: "var(--tx-0)",
-                          fontSize: 12.5,
-                        }}
-                      >
-                        <span className="mono ellipsis" style={{ fontWeight: selected ? 650 : 450 }}>
-                          {m.id}
-                        </span>
-                        {m.owned_by && (
-                          <span className="muted" style={{ fontSize: 11, flexShrink: 0, marginLeft: 8 }}>
-                            {m.owned_by}
+                  {filtered.length > 0 ? (
+                    filtered.map((m) => {
+                      const selected = m.id === value.model;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            onModelChange(m.id);
+                            setTypingFilter(false);
+                            setOpenList(false);
+                            if (value.base_url.trim() || value.key_ref) {
+                              rememberApiEndpoint({
+                                provider: value.provider,
+                                base_url: value.base_url,
+                                key_ref: value.key_ref,
+                                model: m.id,
+                                reasoning_effort: value.reasoning_effort ?? "default",
+                                total_turn_timeout_sec: curTimeout,
+                              });
+                            }
+                          }}
+                          className="row between"
+                          style={{
+                            width: "100%",
+                            textAlign: "left",
+                            padding: "7px 10px",
+                            borderRadius: 9,
+                            border: 0,
+                            cursor: "pointer",
+                            background: selected ? "#fbf3ee" : "transparent",
+                            color: "var(--tx-0)",
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <span className="mono ellipsis" style={{ fontWeight: selected ? 650 : 450 }}>
+                            {m.id}
                           </span>
-                        )}
+                          {m.owned_by && (
+                            <span className="muted" style={{ fontSize: 11, flexShrink: 0, marginLeft: 8 }}>
+                              {m.owned_by}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="row between" style={{ padding: "6px 8px", fontSize: 12 }}>
+                      <span className="muted">没有匹配「{value.model.trim()}」的模型</span>
+                      <button
+                        type="button"
+                        onClick={() => setTypingFilter(false)}
+                        style={{ border: 0, background: "transparent", color: "var(--accent-deep)", cursor: "pointer", fontSize: 12 }}
+                      >
+                        显示全部 {models.length} 个
                       </button>
-                    );
-                  })}
+                    </div>
+                  )}
                 </div>
               </div>
             </motion.div>

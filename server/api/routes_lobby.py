@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -107,11 +108,11 @@ async def create_match(
         cfg = dict(seat_dict.get("adapter_config") or {})
         inline_key = cfg.pop("inline_api_key", None) or cfg.pop("api_key", None)
         if isinstance(inline_key, str) and inline_key.strip():
-            key_name = cfg.get("api_key_ref") or f"seat_{idx}_inline"
-            if isinstance(key_name, str) and key_name.startswith(("vault:", "env:")):
-                key_name = key_name.split(":", 1)[1]
-            ctx.key_vault.set_key(str(key_name), inline_key.strip())
-            cfg["api_key_ref"] = f"vault:{key_name}"
+            # Always isolate pasted inline keys into a unique ephemeral memory slot;
+            # NEVER overwrite a shared named KeyVault entry!
+            ephemeral_name = f"_inline_create_{idx}_{secrets.token_hex(3)}"
+            ctx.key_vault.set_key(ephemeral_name, inline_key.strip(), persist_local=False)
+            cfg["api_key_ref"] = f"vault:{ephemeral_name}"
         seat_dict["adapter_config"] = cfg
         seats_payload.append(seat_dict)
 

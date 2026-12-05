@@ -77,7 +77,9 @@ class ForkMatchBody(BaseModel):
 class StoreKeyBody(BaseModel):
     key_ref: str | None = None
     key_name: str | None = None
-    api_key: str = Field(repr=False)
+    api_key: str = Field(default="", repr=False)
+    provider: Literal["openai_compatible", "anthropic", "gemini"] | None = None
+    base_url: str | None = None
     persist_local: bool = True
     persist_env_local: bool = False
 
@@ -145,16 +147,25 @@ async def store_api_key(
     raw_name = (body.key_name or body.key_ref or "default").strip()
     if raw_name.lower().startswith(("vault:", "mem:", "env:")):
         raw_name = raw_name.split(":", 1)[1].strip()
-    masked = ctx.key_vault.set_key(
-        raw_name,
-        body.api_key.strip(),
-        persist_env_local=body.persist_env_local,
-        persist_local=body.persist_local,
-    )
+    try:
+        masked = ctx.key_vault.set_key(
+            raw_name,
+            body.api_key.strip(),
+            persist_env_local=body.persist_env_local,
+            persist_local=body.persist_local,
+            provider=body.provider,
+            base_url=body.base_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    meta_fn = getattr(ctx.key_vault, "get_key_meta", None)
+    meta = meta_fn(raw_name) if callable(meta_fn) else {}
     return {
         "key_ref": f"vault:{raw_name}",
         "name": raw_name,
         "masked": masked,
+        "provider": meta.get("provider", ""),
+        "base_url": meta.get("base_url", ""),
         "persisted": bool(body.persist_local or body.persist_env_local),
     }
 
@@ -168,6 +179,8 @@ async def list_api_keys(ctx: AppContext = Depends(require_god)) -> dict[str, Any
             "name": item.get("key_name") or item.get("name") or "",
             "masked": item.get("preview") or item.get("masked") or "****",
             "source": item.get("source", "memory"),
+            "provider": item.get("provider", ""),
+            "base_url": item.get("base_url", ""),
         }
         for item in raw_list
     ]
@@ -501,11 +514,11 @@ async def god_handoff_seat(
     cfg = dict(body.adapter_config)
     inline_key = cfg.pop("inline_api_key", None) or cfg.pop("api_key", None)
     if isinstance(inline_key, str) and inline_key.strip():
-        key_name = cfg.get("api_key_ref") or f"{seat_id}_inline"
-        if isinstance(key_name, str) and key_name.lower().startswith(("vault:", "mem:", "env:")):
-            key_name = key_name.split(":", 1)[1].strip()
-        ctx.key_vault.set_key(str(key_name), inline_key.strip())
-        cfg["api_key_ref"] = f"vault:{key_name}"
+        # Always isolate pasted inline keys into a per-seat ephemeral slot;
+        # NEVER overwrite a shared named KeyVault entry (e.g. `vault:ai-yp-mk`)!
+        ephemeral_name = f"_inline_{match_id}_{seat_id}_{secrets.token_hex(3)}"
+        ctx.key_vault.set_key(ephemeral_name, inline_key.strip(), persist_local=False)
+        cfg["api_key_ref"] = f"vault:{ephemeral_name}"
 
     res = await actor.swap_seat_adapter(
         seat_id,

@@ -42,15 +42,21 @@ class FallbackKeyVault:
     def set_key(
         self,
         key_name: str,
-        api_key: str,
+        api_key: str = "",
         *,
         persist_env_local: bool = False,
         persist_local: bool = False,
+        provider: str | None = None,
+        base_url: str | None = None,
     ) -> str:
-        self._memory[key_name] = api_key
+        if api_key:
+            self._memory[key_name] = api_key
+        effective = self._memory.get(key_name, "")
+        if not effective:
+            raise ValueError("api_key must not be empty")
         if persist_env_local:
-            self._append_env_local(key_name, api_key)
-        return self.mask_key(api_key)
+            self._append_env_local(key_name, effective)
+        return self.mask_key(effective)
 
     def _append_env_local(self, key_name: str, api_key: str) -> None:
         path = self._settings.env_local_path

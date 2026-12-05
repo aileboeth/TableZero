@@ -3327,7 +3327,35 @@
           },
           "api_key": {
             "type": "string",
-            "title": "Api Key"
+            "title": "Api Key",
+            "default": ""
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "openai_compatible",
+                  "anthropic",
+                  "gemini"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
           },
           "persist_local": {
             "type": "boolean",
@@ -3341,9 +3369,6 @@
           }
         },
         "type": "object",
-        "required": [
-          "api_key"
-        ],
         "title": "StoreKeyBody"
       },
       "TtsConfig": {

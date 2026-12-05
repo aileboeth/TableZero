@@ -1073,19 +1073,53 @@ def test_key_vault_persists_locally_across_restarts_for_arbitrary_names(tmp_path
     app1 = create_app(settings=settings1, registry=reg1)
 
     with TestClient(app1) as client1:
+        # New key with empty api_key MUST be rejected with 422
+        r_empty = client1.post(
+            "/api/v1/god/keys",
+            headers=god_headers,
+            json={"key_name": "no_secret", "api_key": "", "base_url": "https://ai.yp.mk/v1"},
+        )
+        assert r_empty.status_code == 422
+
         r1 = client1.post(
             "/api/v1/god/keys",
             headers=god_headers,
-            json={"key_name": "yp", "api_key": "sk-yp-permanent-secret-9988"},
+            json={
+                "key_name": "yp",
+                "api_key": "sk-yp-permanent-secret-9988",
+                "provider": "openai_compatible",
+                "base_url": "https://ai.yp.mk/v1/chat/completions",
+            },
         )
         assert r1.status_code == 200, r1.text
         assert r1.json()["key_ref"] == "vault:yp"
         assert r1.json()["persisted"] is True
+        assert r1.json()["provider"] == "openai_compatible"
+        assert r1.json()["base_url"] == "https://ai.yp.mk/v1"
+
+        # Update base_url/provider WITHOUT re-pasting api_key preserves original secret!
+        r1_upd = client1.post(
+            "/api/v1/god/keys",
+            headers=god_headers,
+            json={
+                "key_name": "yp",
+                "api_key": "",
+                "provider": "openai_compatible",
+                "base_url": "https://ai.yp.mk/v1/",
+            },
+        )
+        assert r1_upd.status_code == 200, r1_upd.text
+        assert r1_upd.json()["base_url"] == "https://ai.yp.mk/v1"
 
         r2 = client1.post(
             "/api/v1/god/keys",
             headers=god_headers,
-            json={"key_name": "百炼", "api_key": "sk-bailian-permanent-secret-7766"},
+            json={
+                "key_name": "百炼",
+                "api_key": "sk-bailian-permanent-secret-7766",
+                "provider": "openai_compatible",
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            },
         )
         assert r2.status_code == 200, r2.text
         assert r2.json()["key_ref"] == "vault:百炼"
@@ -1138,8 +1172,12 @@ def test_key_vault_persists_locally_across_restarts_for_arbitrary_names(tmp_path
         by_ref = {item["key_ref"]: item for item in listed}
         assert "vault:yp" in by_ref
         assert by_ref["vault:yp"]["source"] == "local"
+        assert by_ref["vault:yp"]["provider"] == "openai_compatible"
+        assert by_ref["vault:yp"]["base_url"] == "https://ai.yp.mk/v1"
+        assert "sk-yp-permanent-secret-9988" not in json.dumps(listed)
         assert "vault:百炼" in by_ref
         assert by_ref["vault:百炼"]["source"] == "local"
+        assert by_ref["vault:百炼"]["base_url"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
         # Deleting removes from memory AND data/key_vault.json
         d1 = client2.delete("/api/v1/god/keys/yp", headers=god_headers)
@@ -1149,6 +1187,84 @@ def test_key_vault_persists_locally_across_restarts_for_arbitrary_names(tmp_path
     vault3 = KeyVault(settings=load_settings(project_root=tmp_path, data_dir=data_dir))
     assert vault3.get_key("vault:yp") is None
     assert vault3.get_key("vault:百炼") == "sk-bailian-permanent-secret-7766"
+
+    # Regression: pasting inline_api_key during create_match OR handoff MUST NEVER overwrite a shared named vault key!
+    settings4 = load_settings(project_root=tmp_path, data_dir=data_dir, god_token=god_token)
+    reg4 = PluginRegistry()
+    reg4.discover()
+    app4 = create_app(settings=settings4, registry=reg4)
+    with TestClient(app4) as client4:
+        r_shared = client4.post(
+            "/api/v1/god/keys",
+            headers=god_headers,
+            json={
+                "key_name": "shared_relay",
+                "api_key": "sk-original-grok-key-288e",
+                "provider": "openai_compatible",
+                "base_url": "https://relay.example.invalid/v1",
+            },
+        )
+        assert r_shared.status_code == 200
+
+        # Create match with seat_1 passing BOTH api_key_ref='vault:shared_relay' AND inline_api_key='sk-other-gpt-key-b0cc'
+        m_res = client4.post(
+            "/api/v1/matches",
+            headers=god_headers,
+            json={
+                "game_id": "trust_betrayal",
+                "seats": [
+                    {
+                        "display_name": "GPT",
+                        "adapter_type": "api_hosted",
+                        "adapter_config": {
+                            "provider": "openai_compatible",
+                            "model": "gpt-6-luna",
+                            "base_url": "https://relay.example.invalid/v1",
+                            "api_key_ref": "vault:shared_relay",
+                            "inline_api_key": "sk-other-gpt-key-b0cc",
+                        },
+                    },
+                    {
+                        "display_name": "Grok",
+                        "adapter_type": "api_hosted",
+                        "adapter_config": {
+                            "provider": "openai_compatible",
+                            "model": "grok-4.6",
+                            "base_url": "https://relay.example.invalid/v1",
+                            "api_key_ref": "vault:shared_relay",
+                        },
+                    },
+                ],
+                "auto_start": False,
+            },
+        )
+        assert m_res.status_code == 200, m_res.text
+        mid = m_res.json()["match"]["match_id"]
+
+        # Handoff seat_1 passing BOTH api_key_ref='vault:shared_relay' AND inline_api_key='sk-third-key-9999'
+        h_res = client4.post(
+            f"/api/v1/matches/{mid}/god/seats/seat_1/handoff",
+            headers=god_headers,
+            json={
+                "adapter_type": "api_hosted",
+                "adapter_config": {
+                    "provider": "openai_compatible",
+                    "model": "gpt-6-luna",
+                    "base_url": "https://relay.example.invalid/v1",
+                    "api_key_ref": "vault:shared_relay",
+                    "inline_api_key": "sk-third-key-9999",
+                },
+            },
+        )
+        assert h_res.status_code == 200, h_res.text
+
+        # `vault:shared_relay` MUST remain untouched (still Grok's key) and ephemeral _inline_* keys hidden from /god/keys!
+        listed4 = client4.get("/api/v1/god/keys", headers=god_headers).json()["keys"]
+        assert not any(k["name"].startswith("_inline_") for k in listed4)
+        assert app4.state.ctx.key_vault.get_key("vault:shared_relay") == "sk-original-grok-key-288e"
+
+    vault5 = KeyVault(settings=load_settings(project_root=tmp_path, data_dir=data_dir))
+    assert vault5.get_key("vault:shared_relay") == "sk-original-grok-key-288e"
 
 
 def test_model_presets_per_brand_crud_secret_stripping_and_corrupt_backup(tmp_path: Path) -> None:

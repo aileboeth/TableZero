@@ -161,10 +161,13 @@ class KeyVault:
         self._lock = threading.Lock()
         self._memory_keys: dict[str, str] = {}
         self._persisted_keys: dict[str, str] = {}
+        self._key_meta: dict[str, dict[str, str]] = {}
         self._env_file_cache: dict[str, str] = {}
         if settings is not None:
             self._env_file_cache.update(settings.env_file_values)
-            self._persisted_keys.update(self._load_local_vault_unlocked())
+            loaded_keys, loaded_meta = self._load_local_vault_unlocked()
+            self._persisted_keys.update(loaded_keys)
+            self._key_meta.update(loaded_meta)
 
     def __repr__(self) -> str:
         return f"KeyVault(persisted={len(self._persisted_keys)}, in_memory={len(self._memory_keys)})"
@@ -191,42 +194,79 @@ class KeyVault:
         except OSError:
             pass
 
-    def _load_local_vault_unlocked(self) -> dict[str, str]:
+    @staticmethod
+    def _clean_base_url(raw: str | None) -> str:
+        val = (raw or "").strip().replace("\r", "").replace("\n", "").rstrip("/")
+        for suffix in ("/chat/completions", "/v1/messages", "/messages"):
+            if val.lower().endswith(suffix):
+                val = val[: -len(suffix)].rstrip("/")
+        return val
+
+    @staticmethod
+    def _clean_provider(raw: str | None) -> str:
+        val = (raw or "").strip().lower()
+        return val if val in ("openai_compatible", "anthropic", "gemini") else ""
+
+    def _load_local_vault_unlocked(self) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
         path = self._vault_file_path()
         if path is None or not path.is_file():
-            return {}
+            return {}, {}
         try:
             raw_text = path.read_text(encoding="utf-8")
         except OSError:
-            return {}
+            return {}, {}
         if not raw_text.strip():
-            return {}
+            return {}, {}
         try:
             data = json.loads(raw_text)
         except json.JSONDecodeError as exc:
             self._backup_corrupt_vault_unlocked(path, f"invalid JSON: {exc}")
-            return {}
+            return {}, {}
         raw_map = data.get("keys") if isinstance(data, dict) else None
         if not isinstance(raw_map, dict):
             self._backup_corrupt_vault_unlocked(path, "missing 'keys' object")
-            return {}
-        out: dict[str, str] = {}
+            return {}, {}
+        keys_out: dict[str, str] = {}
+        meta_out: dict[str, dict[str, str]] = {}
         for k, v in raw_map.items():
-            if isinstance(k, str) and isinstance(v, str):
-                ck = k.strip()
+            if not isinstance(k, str):
+                continue
+            ck = k.strip()
+            if not ck:
+                continue
+            if isinstance(v, str):
                 cv = v.strip().replace("\r", "").replace("\n", "")
-                if ck and cv:
-                    out[ck] = cv
-        return out
+                if cv:
+                    keys_out[ck] = cv
+            elif isinstance(v, dict):
+                raw_secret = v.get("api_key")
+                if isinstance(raw_secret, str):
+                    cv = raw_secret.strip().replace("\r", "").replace("\n", "")
+                    if cv:
+                        keys_out[ck] = cv
+                        prov = self._clean_provider(v.get("provider") if isinstance(v.get("provider"), str) else "")
+                        burl = self._clean_base_url(v.get("base_url") if isinstance(v.get("base_url"), str) else "")
+                        if prov or burl:
+                            meta_out[ck] = {"provider": prov, "base_url": burl}
+        return keys_out, meta_out
 
     def _save_local_vault_unlocked(self) -> None:
         path = self._vault_file_path()
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
+        entries: dict[str, dict[str, str]] = {}
+        for k, secret in self._persisted_keys.items():
+            meta = self._key_meta.get(k) or {}
+            entry: dict[str, str] = {"api_key": secret}
+            if meta.get("provider"):
+                entry["provider"] = meta["provider"]
+            if meta.get("base_url"):
+                entry["base_url"] = meta["base_url"]
+            entries[k] = entry
         payload = {
-            "version": 1,
-            "keys": dict(self._persisted_keys),
+            "version": 2,
+            "keys": entries,
         }
         serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
         fd, tmp_name = tempfile.mkstemp(
@@ -270,19 +310,34 @@ class KeyVault:
     def set_key(
         self,
         key_name: str,
-        api_key: str,
+        api_key: str = "",
         *,
         persist_env_local: bool = False,
         persist_local: bool = False,
+        provider: str | None = None,
+        base_url: str | None = None,
     ) -> str:
         _, normalized = self._strip_ref_prefix(key_name)
         if not normalized:
             raise ValueError("key_name must not be empty")
-        clean_secret = api_key.strip().replace("\r", "").replace("\n", "")
-        if not clean_secret:
-            raise ValueError("api_key must not be empty")
+        clean_secret = (api_key or "").strip().replace("\r", "").replace("\n", "")
         with self._lock:
+            if not clean_secret:
+                existing = self._memory_keys.get(normalized) or self._persisted_keys.get(normalized) or ""
+                if not existing:
+                    raise ValueError("api_key must not be empty")
+                clean_secret = existing
             self._memory_keys[normalized] = clean_secret
+            if provider is not None or base_url is not None:
+                cur_meta = dict(self._key_meta.get(normalized) or {})
+                if provider is not None:
+                    cur_meta["provider"] = self._clean_provider(provider)
+                if base_url is not None:
+                    cur_meta["base_url"] = self._clean_base_url(base_url)
+                if cur_meta.get("provider") or cur_meta.get("base_url"):
+                    self._key_meta[normalized] = cur_meta
+                else:
+                    self._key_meta.pop(normalized, None)
             if (persist_local or persist_env_local) and self._settings is not None:
                 self._persisted_keys[normalized] = clean_secret
                 self._save_local_vault_unlocked()
@@ -290,6 +345,17 @@ class KeyVault:
                 self._write_env_local_entry(normalized, clean_secret)
                 self._env_file_cache[normalized] = clean_secret
         return self.mask_key(clean_secret)
+
+    def get_key_meta(self, key_ref: str) -> dict[str, str]:
+        if not key_ref or not key_ref.strip():
+            return {}
+        _, name = self._strip_ref_prefix(key_ref)
+        if not name:
+            return {}
+        upper = name.upper()
+        with self._lock:
+            meta = self._key_meta.get(name) or self._key_meta.get(upper)
+            return dict(meta) if meta else {}
 
     def _write_env_local_entry(self, key_name: str, value: str) -> None:
         assert self._settings is not None
@@ -416,36 +482,50 @@ class KeyVault:
             env_cache = dict(self._env_file_cache)
             persisted = dict(self._persisted_keys)
             mem_keys = dict(self._memory_keys)
+            key_meta = {k: dict(v) for k, v in self._key_meta.items()}
 
         for k, val in env_cache.items():
             if val and _is_allowed_env_key_name(k):
+                meta = key_meta.get(k) or {}
                 seen[k] = {
                     "ref": f"env:{k}",
                     "key_name": k,
                     "source": "env_file",
                     "masked": self.mask_key(val),
+                    "provider": meta.get("provider", ""),
+                    "base_url": meta.get("base_url", ""),
                 }
 
         for k, val in persisted.items():
             if val:
                 ref_prefix = "env" if (_is_allowed_env_key_name(k) and k.isupper()) else "vault"
+                meta = key_meta.get(k) or {}
                 seen[k] = {
                     "ref": f"{ref_prefix}:{k}",
                     "key_name": k,
                     "source": "local",
                     "masked": self.mask_key(val),
+                    "provider": meta.get("provider", ""),
+                    "base_url": meta.get("base_url", ""),
                 }
 
         for k, val in mem_keys.items():
-            if val:
+            if val and not k.startswith("_inline_"):
                 ref_prefix = "env" if (_is_allowed_env_key_name(k) and k.isupper()) else "vault"
                 src = "local" if k in persisted else "vault"
+                meta = key_meta.get(k) or {}
                 seen[k] = {
                     "ref": f"{ref_prefix}:{k}",
                     "key_name": k,
                     "source": src,
                     "masked": self.mask_key(val),
+                    "provider": meta.get("provider", ""),
+                    "base_url": meta.get("base_url", ""),
                 }
+
+        for item in seen.values():
+            item.setdefault("provider", "")
+            item.setdefault("base_url", "")
 
         return list(seen.values())
 
@@ -456,6 +536,8 @@ class KeyVault:
             if name in self._memory_keys:
                 del self._memory_keys[name]
                 existed = True
+            if name in self._key_meta:
+                del self._key_meta[name]
             if name in self._persisted_keys:
                 del self._persisted_keys[name]
                 self._save_local_vault_unlocked()
@@ -1423,6 +1505,12 @@ class ApiHostedSeatAdapter:
     ) -> StreamCallResult:
         api_key = self._resolve_api_key()
         base_url = self.profile.resolved_base_url()
+        if not self.profile.base_url and self.profile.api_key_ref and self._key_vault is not None:
+            meta_fn = getattr(self._key_vault, "get_key_meta", None)
+            if callable(meta_fn):
+                vault_meta = meta_fn(self.profile.api_key_ref)
+                if isinstance(vault_meta, dict) and vault_meta.get("base_url"):
+                    base_url = str(vault_meta["base_url"]).rstrip("/")
         sem = _get_endpoint_semaphore(self.profile.provider, base_url, self.profile.concurrency_limit)
         backoff_schedule = (2.0, 5.0, 12.0)
         max_retries = max(0, int(self.profile.max_retries))
@@ -2042,6 +2130,13 @@ async def discover_provider_models(
 
     explicit_ref = (api_key_ref or "").strip() or None
     explicit_inline = (inline_api_key or "").strip() or None
+
+    if not cleaned_base and explicit_ref and key_vault is not None:
+        meta_fn = getattr(key_vault, "get_key_meta", None)
+        if callable(meta_fn):
+            vault_meta = meta_fn(explicit_ref)
+            if isinstance(vault_meta, dict) and vault_meta.get("base_url"):
+                cleaned_base = str(vault_meta["base_url"]).rstrip("/")
 
     profile = ApiSeatProfile(
         provider=provider,
