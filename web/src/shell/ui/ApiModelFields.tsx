@@ -245,6 +245,9 @@ export function ApiModelFields({
   const [openList, setOpenList] = useState(false);
   const [typingFilter, setTypingFilter] = useState(false);
   const [savedEps, setSavedEps] = useState<SavedEndpoint[]>(() => loadSavedEndpoints());
+  const [editingBoundUrl, setEditingBoundUrl] = useState(false);
+  const [boundUrlDraft, setBoundUrlDraft] = useState("");
+  const [savingBoundUrl, setSavingBoundUrl] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
 
   // A vault key bound to a URL decides where requests go (the backend enforces the same).
@@ -253,6 +256,33 @@ export function ApiModelFields({
   useEffect(() => {
     if (boundUrl && cleanUrl(value.base_url) !== boundUrl) onChange({ base_url: boundUrl });
   }, [boundUrl, value.base_url, onChange]);
+  useEffect(() => {
+    setEditingBoundUrl(false);
+  }, [value.key_ref]);
+
+  const saveBoundUrl = async () => {
+    if (!boundEntry || savingBoundUrl) return;
+    const nextUrl = cleanUrl(boundUrlDraft);
+    setSavingBoundUrl(true);
+    try {
+      await api.god("POST", "/api/v1/god/keys", {
+        key_name: boundEntry.name,
+        api_key: "",
+        provider: value.provider,
+        base_url: nextUrl,
+        persist_local: true,
+      });
+      onChange({ base_url: nextUrl });
+      MODEL_CACHE.clear();
+      window.dispatchEvent(new Event(VAULT_KEYS_SYNC_EVENT));
+      setEditingBoundUrl(false);
+      toast(nextUrl ? `已更新密钥 ${boundEntry.key_ref} 的地址（共用模板已同步）` : `已取消密钥 ${boundEntry.key_ref} 的固定地址`);
+    } catch (e) {
+      toast(errorText(e), "err");
+    } finally {
+      setSavingBoundUrl(false);
+    }
+  };
 
   const effBaseUrl = boundUrl || cleanUrl(value.base_url);
   const inlineTrim = value.inline_key.trim();
@@ -384,7 +414,7 @@ export function ApiModelFields({
     });
     setSavedEps(loadSavedEndpoints());
     if (value.inline_key.trim()) {
-      toast("已存为常用配置（临时粘贴的 Key 不会写入，建议用密钥库绑定 key_ref）");
+      toast("已存为常用配置（临时粘贴的 Key 不会写入；存为模型模板会自动安全保存 Key）");
     } else {
       toast("已存为常用 API 配置");
     }
@@ -469,7 +499,7 @@ export function ApiModelFields({
         >
           <option value="">密钥：自动 / 环境变量</option>
           {value.key_ref && !boundEntry && !vaultKeys.includes(value.key_ref) && (
-            <option value={value.key_ref}>{value.key_ref}（未在密钥库）</option>
+            <option value={value.key_ref}>{value.key_ref}（未找到，请重贴 Key）</option>
           )}
           {vaultKeys.map((k) => {
             const entry = vaultKeyEntries?.find((x) => x.key_ref === k);
@@ -506,22 +536,62 @@ export function ApiModelFields({
       </div>
       {!value.key_ref && !value.inline_key.trim() && !implicitKeyAllowed(value.provider, value.base_url) && (
         <div style={{ fontSize: 11.5, color: "var(--warn)", lineHeight: 1.45 }}>
-          这个接口地址没有绑定密钥，开局会被拒绝（不会把环境变量里的官方 Key 发给第三方）。请在上方选择密钥库里的密钥，或直接粘贴 Key。
+          这个接口地址没有绑定密钥，开局会被拒绝（不会把环境变量里的官方 Key 发给第三方）。请在上方选择已存密钥，或直接粘贴 Key。
         </div>
       )}
 
       <div className="col" style={{ gap: 4 }}>
-        <input
-          className="input"
-          placeholder="Base URL（可空，默认按服务商识别）"
-          value={boundUrl || value.base_url}
-          disabled={Boolean(boundUrl)}
-          title={boundUrl ? "地址由所选密钥决定" : undefined}
-          onChange={(e) => onChange({ base_url: e.target.value })}
-        />
+        <div className="row" style={{ gap: 6 }}>
+          <input
+            className="input"
+            placeholder="Base URL（可空，默认按服务商识别）"
+            value={editingBoundUrl ? boundUrlDraft : (boundUrl || value.base_url)}
+            disabled={Boolean(boundUrl) && !editingBoundUrl}
+            title={boundUrl && !editingBoundUrl ? "地址跟随当前密钥；点右侧「改地址」可直接更新" : undefined}
+            onChange={(e) => {
+              if (editingBoundUrl) setBoundUrlDraft(e.target.value);
+              else onChange({ base_url: e.target.value });
+            }}
+            onKeyDown={(e) => {
+              if (editingBoundUrl && e.key === "Enter") {
+                e.preventDefault();
+                void saveBoundUrl();
+              }
+              if (editingBoundUrl && e.key === "Escape") {
+                setEditingBoundUrl(false);
+              }
+            }}
+          />
+          {boundEntry && boundUrl && !value.inline_key.trim() && (
+            editingBoundUrl ? (
+              <>
+                <Btn size="xs" variant="primary" disabled={savingBoundUrl} onClick={() => void saveBoundUrl()} style={{ flexShrink: 0 }}>
+                  {savingBoundUrl ? "保存中…" : "保存"}
+                </Btn>
+                <Btn size="xs" disabled={savingBoundUrl} onClick={() => setEditingBoundUrl(false)} style={{ flexShrink: 0 }}>
+                  取消
+                </Btn>
+              </>
+            ) : (
+              <Btn
+                size="xs"
+                onClick={() => {
+                  setBoundUrlDraft(boundUrl);
+                  setEditingBoundUrl(true);
+                }}
+                title="修改这把已存密钥的接口地址（所有共用它的模板会自动同步）"
+                style={{ flexShrink: 0 }}
+              >
+                改地址
+              </Btn>
+            )
+          )}
+        </div>
         {boundUrl && (
           <span className="muted" style={{ fontSize: 11.5 }}>
-            地址跟随密钥 <span className="mono">{value.key_ref}</span>；要换地址，请在「密钥与模板」里编辑这个密钥，所有用它的模板会一起更新。
+            {editingBoundUrl
+              ? `保存后将同步更新已存密钥 ${boundEntry?.key_ref ?? value.key_ref} 的地址（共用模板一起生效）`
+              : `地址跟随已存密钥 ${boundEntry?.key_ref ?? value.key_ref}；要换 Key 直接在上方粘贴即可。`}
           </span>
         )}
       </div>

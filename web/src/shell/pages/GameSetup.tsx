@@ -525,18 +525,56 @@ export function GameSetup({ gameId }: { gameId: string }) {
     const name = tplName.trim();
     if (!name) return;
     setSavingTpl(true);
-    const seatTemplates = seats.map(draftToTemplate);
     const desc = tplNote.trim();
-    const payload: { id?: string; name: string; description?: string; seats: LineupSeatTemplate[] } = {
-      name,
-      description: desc,
-      seats: seatTemplates,
-    };
-    if (existingByName && !existingByName.id.startsWith("local_")) {
-      payload.id = existingByName.id;
-    }
+    let seatTemplates = seats.map(draftToTemplate);
 
     try {
+      const workingKeys = [...keys];
+      const batchDeposited = new Map<string, string>();
+      const updatedSeats = [...seats];
+      let depositedCount = 0;
+
+      for (let i = 0; i < updatedSeats.length; i++) {
+        const s = updatedSeats[i];
+        if (s.adapter_type !== "api_hosted" || s.key_ref.trim() || !s.inline_key.trim()) continue;
+        const fp = `${s.provider}|${s.base_url.trim().replace(/\/+$/, "").toLowerCase()}|${s.inline_key.trim()}`;
+        let ref = batchDeposited.get(fp);
+        if (!ref) {
+          ref = await depositInlineKeyToVault({
+            inlineKey: s.inline_key,
+            provider: s.provider,
+            baseUrl: s.base_url,
+            existingKeys: workingKeys,
+            fallbackBrand: s.brand ?? undefined,
+          });
+          batchDeposited.set(fp, ref);
+          const namePart = ref.replace(/^(?:vault|env|mem):/i, "");
+          workingKeys.push({
+            key_ref: ref,
+            name: namePart,
+            masked: "****",
+            source: "local",
+            provider: s.provider,
+            base_url: s.base_url.trim(),
+          });
+          depositedCount++;
+        }
+        updatedSeats[i] = { ...s, key_ref: ref, inline_key: "" };
+      }
+      if (depositedCount > 0) {
+        setSeats(updatedSeats);
+      }
+      seatTemplates = updatedSeats.map(draftToTemplate);
+
+      const payload: { id?: string; name: string; description?: string; seats: LineupSeatTemplate[] } = {
+        name,
+        description: desc,
+        seats: seatTemplates,
+      };
+      if (existingByName && !existingByName.id.startsWith("local_")) {
+        payload.id = existingByName.id;
+      }
+
       const res = await api.god<{ lineup: LineupPreset }>("POST", "/api/v1/god/lineups", payload);
       const saved = sanitizeLineupPreset(res.lineup);
       if (saved) {
@@ -551,10 +589,11 @@ export function GameSetup({ gameId }: { gameId: string }) {
       setTplNote("");
       setSaveOpen(false);
       notifyLineupsChanged();
-      toast(`已保存方案模板「${name}」`);
-      if (hasInlineKey) {
-        toast("临时粘贴的 Key 不会写入模板，建议存入密钥库后绑定 key_ref");
-      }
+      toast(
+        depositedCount > 0
+          ? `已自动安全保存 ${depositedCount} 把 Key 并存入方案「${name}」`
+          : `已保存方案模板「${name}」`,
+      );
     } catch (e) {
       if (e instanceof ApiError && e.status !== 404) {
         toast(errorText(e), "err");
@@ -576,9 +615,6 @@ export function GameSetup({ gameId }: { gameId: string }) {
         setTplNote("");
         setSaveOpen(false);
         toast(`已缓存方案模板「${name}」（本地）`);
-        if (hasInlineKey) {
-          toast("临时粘贴的 Key 不会写入模板，建议存入密钥库后绑定 key_ref");
-        }
       }
     } finally {
       setSavingTpl(false);
@@ -772,8 +808,8 @@ export function GameSetup({ gameId }: { gameId: string }) {
           <div className="row between" style={{ marginBottom: 30, position: "relative", zIndex: 1 }}>
             <Btn onClick={() => go({ name: "lobby" })}>← 返回大厅</Btn>
             <div className="row" style={{ gap: 10 }}>
-              <Btn size="sm" onClick={() => setVaultModal({ tab: "keys" })}>
-                密钥与模板
+              <Btn size="sm" onClick={() => setVaultModal({ tab: "models" })}>
+                模型模板
               </Btn>
               <span className="pill mono">
                 {gameId} · v{m?.version}
@@ -1012,7 +1048,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
                               )}
                               {hasInlineKey && (
                                 <span style={{ color: "var(--accent-deep)" }}>
-                                  临时粘贴的 Key 不会写入模板，建议存入密钥库后绑定 key_ref
+                                  粘贴的 Key 会在保存方案时自动隔离存本机并绑定，模板本身不含明文 Key
                                 </span>
                               )}
                             </div>
@@ -1244,7 +1280,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
       <KeysDialog
         open={!!vaultModal}
         onClose={() => setVaultModal(null)}
-        initialTab={vaultModal?.tab ?? "keys"}
+        initialTab={vaultModal?.tab ?? "models"}
         initialBrand={vaultModal?.brand}
       />
 
@@ -1711,7 +1747,7 @@ function SeatEditor({
           <button
             type="button"
             onClick={() => onManageBrand(effectiveBrand)}
-            title={`在密钥与模板库中查看/管理「${effectiveBrandMeta.display_name}」的全部模板`}
+            title={`在模型模板库中查看/管理「${effectiveBrandMeta.display_name}」的全部模板`}
             style={{
               border: "1px solid var(--line)",
               background: "var(--surface)",

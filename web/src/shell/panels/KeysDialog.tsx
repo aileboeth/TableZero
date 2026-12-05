@@ -18,27 +18,14 @@ import type {
   VaultKey,
 } from "../api/types";
 import { ADAPTERS, BRAND_PRESETS, adapterMeta } from "../constants";
-import { ApiModelFields, findVaultKey, implicitKeyAllowed, keyRefName, type ApiModelFieldsValue } from "../ui/ApiModelFields";
+import { ApiModelFields, findVaultKey, implicitKeyAllowed, type ApiModelFieldsValue } from "../ui/ApiModelFields";
 import { Modal, useToast } from "../ui/kit";
-import { Btn, Chip, Segmented, spring } from "../ui/motion";
+import { Btn, Segmented, spring } from "../ui/motion";
 
 export type { VaultKey };
 
 const VAULT_KEYS_SYNC_EVENT = "tz:vault-keys-changed";
 export const LINEUPS_SYNC_EVENT = "tz:lineups-changed";
-
-const SOURCE_LABEL: Record<string, string> = {
-  local: "本地永久",
-  env_file: ".env",
-  env: "环境变量",
-  vault: "仅内存",
-};
-
-const PROVIDER_LABEL: Record<string, string> = {
-  openai_compatible: "OpenAI 兼容",
-  anthropic: "Anthropic",
-  gemini: "Gemini",
-};
 
 const EFFORT_LABEL: Record<string, string> = {
   default: "默认思考",
@@ -79,12 +66,12 @@ export function useVaultKeys(open = true) {
   return { keys, refresh };
 }
 
-export type VaultDialogTab = "keys" | "models" | "lineups";
+export type VaultDialogTab = "models" | "lineups";
 
 export function KeysButton({
   size,
-  label = "密钥与模板",
-  initialTab = "keys",
+  label = "模型模板",
+  initialTab = "models",
   initialBrand,
 }: {
   size?: "xs" | "sm" | "md";
@@ -96,24 +83,22 @@ export function KeysButton({
   return (
     <>
       <Btn size={size} onClick={() => setOpen(true)}>
-        <KeyIcon /> {label}
+        <TemplateIcon /> {label}
       </Btn>
       <KeysDialog open={open} onClose={() => setOpen(false)} initialTab={initialTab} initialBrand={initialBrand} />
     </>
   );
 }
 
-function KeyIcon() {
+function TemplateIcon() {
   return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-      <circle cx="8" cy="15" r="4" />
-      <path d="M10.8 12.2 20 3m-3 3 3 3m-6 0 2 2" />
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="4" width="18" height="6" rx="2" />
+      <rect x="3" y="14" width="8" height="6" rx="2" />
+      <rect x="14" y="14" width="7" height="6" rx="2" />
     </svg>
   );
 }
-
-/** Same rule as the backend: letters (incl. Chinese), digits, `.`, `_`, `-`; max 64. */
-const KEY_NAME_RE = /^[\p{L}\p{N}_.-]{1,64}$/u;
 
 function normalizeUrlForMatch(raw: string | undefined | null): string {
   return (raw ?? "").trim().replace(/\/+$/, "").toLowerCase();
@@ -245,7 +230,7 @@ function presetToEditorDraft(mp: ModelPreset, asCopy = false): ModelEditorDraft 
 export function KeysDialog({
   open,
   onClose,
-  initialTab = "keys",
+  initialTab = "models",
   initialBrand,
 }: {
   open: boolean;
@@ -260,17 +245,6 @@ export function KeysDialog({
 
   const [tab, setTab] = useState<VaultDialogTab>(initialTab);
   const [brandFilter, setBrandFilter] = useState<string>(initialBrand || "all");
-
-  // Key editor state
-  const [editingKeyName, setEditingKeyName] = useState<string | null>(null);
-  const [editingKeyRef, setEditingKeyRef] = useState<string | null>(null);
-  const [keyName, setKeyName] = useState("");
-  const [keyProvider, setKeyProvider] = useState<ApiProviderKind>("openai_compatible");
-  const [keyBaseUrl, setKeyBaseUrl] = useState("");
-  const [keySecret, setKeySecret] = useState("");
-  const [savingKey, setSavingKey] = useState(false);
-  const [testingKeyRef, setTestingKeyRef] = useState<string | null>(null);
-  const [confirmDelKey, setConfirmDelKey] = useState<string | null>(null);
 
   // Model template editor state
   const [modelDraft, setModelDraft] = useState<ModelEditorDraft | null>(null);
@@ -307,12 +281,6 @@ export function KeysDialog({
   }, [open, refreshLineups]);
 
   useEffect(() => {
-    if (!confirmDelKey) return;
-    const t = setTimeout(() => setConfirmDelKey(null), 3200);
-    return () => clearTimeout(t);
-  }, [confirmDelKey]);
-
-  useEffect(() => {
     if (!confirmDelPreset) return;
     const t = setTimeout(() => setConfirmDelPreset(null), 3200);
     return () => clearTimeout(t);
@@ -323,72 +291,6 @@ export function KeysDialog({
     const t = setTimeout(() => setConfirmDelLineup(null), 3200);
     return () => clearTimeout(t);
   }, [confirmDelLineup]);
-
-  const resetKeyForm = () => {
-    setEditingKeyName(null);
-    setEditingKeyRef(null);
-    setKeyName("");
-    setKeyProvider("openai_compatible");
-    setKeyBaseUrl("");
-    setKeySecret("");
-  };
-
-  const saveKey = async () => {
-    const finalName = (editingKeyName ?? keyName).trim() || "default";
-    if (!editingKeyName && !keySecret.trim()) {
-      toast("新增密钥必须填写 API Key", "err");
-      return;
-    }
-    if (!editingKeyName && !KEY_NAME_RE.test(finalName)) {
-      toast("名称只能用字母（含中文）、数字、点、下划线和连字符，不能有空格或 /", "err");
-      return;
-    }
-    setSavingKey(true);
-    try {
-      const saved = await api.god<{ key_ref?: string }>("POST", "/api/v1/god/keys", {
-        key_name: finalName,
-        api_key: keySecret.trim(),
-        provider: keyProvider,
-        base_url: keyBaseUrl.trim(),
-        persist_local: true,
-      });
-      const shownRef = saved?.key_ref || editingKeyRef || `vault:${finalName}`;
-      toast(editingKeyName ? `已更新接口「${shownRef}」` : `已永久存入「${shownRef}」`);
-      resetKeyForm();
-      await refreshKeys();
-      notifyVaultKeysChanged();
-    } catch (e) {
-      toast(errorText(e), "err");
-    } finally {
-      setSavingKey(false);
-    }
-  };
-
-  const testKeyModels = async (k: VaultKey) => {
-    setTestingKeyRef(k.key_ref);
-    try {
-      const res = await api.god<{ models: { id: string }[]; base_url: string }>("POST", "/api/v1/god/models", {
-        provider: (k.provider || "openai_compatible") as ApiProviderKind,
-        base_url: k.base_url || null,
-        api_key_ref: k.key_ref,
-      });
-      const count = res.models?.length ?? 0;
-      toast(`连通成功：${k.key_ref} 拉取到 ${count} 个可用模型`);
-    } catch (e) {
-      toast(errorText(e), "err");
-    } finally {
-      setTestingKeyRef(null);
-    }
-  };
-
-  const keyUsageCount = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const mp of modelPresets) {
-      const norm = keyRefName(mp.seat.api_key_ref);
-      if (norm) map[norm] = (map[norm] ?? 0) + 1;
-    }
-    return map;
-  }, [modelPresets]);
 
   const brandCounts = useMemo(() => {
     const map: Record<string, number> = {};
@@ -542,7 +444,7 @@ export function KeysDialog({
         };
       });
       if (boundCount === 0) {
-        toast("未找到同 Base URL 的已存密钥，请先在「接口与密钥」存入对应地址的 Key", "err");
+        toast("未找到同 Base URL 的已存密钥，请编辑对应模型模板直接粘贴 Key 保存", "err");
         return;
       }
       await api.god("POST", "/api/v1/god/lineups", {
@@ -600,247 +502,23 @@ export function KeysDialog({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="密钥与模板库" width={780}>
+    <Modal open={open} onClose={onClose} title="模型模板库" width={780}>
       <div className="row between wrap" style={{ gap: 10, marginBottom: 14 }}>
         <Segmented
           id="vault-hub-tabs"
           value={tab}
           onChange={setTab}
           options={[
-            { value: "keys", label: `接口与密钥 (${keys.length})` },
             { value: "models", label: `模型模板 (${modelPresets.length})` },
             { value: "lineups", label: `整桌阵容 (${lineups.length})` },
           ]}
         />
         <span className="muted" style={{ fontSize: 12 }}>
-          全部永久保存在本机 <span className="kbd">data/</span>，与建房页实时互通
+          永久保存在本机 <span className="kbd">data/</span>，与建房页实时互通
         </span>
       </div>
 
-      {/* ─────────────── TAB 1: API Providers & Keys ─────────────── */}
-      {tab === "keys" && (
-        <div className="col" style={{ gap: 14 }}>
-          <div className="col" style={{ gap: 8 }}>
-            <AnimatePresence initial={false}>
-              {keys.map((k) => {
-                const refs = keyUsageCount[k.name] ?? 0;
-                const armed = confirmDelKey === k.key_ref;
-                const isEditing = editingKeyName === k.name;
-                return (
-                  <motion.div
-                    key={k.key_ref}
-                    layout
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, x: -16 }}
-                    transition={spring.cascade}
-                    className="glass col"
-                    style={{
-                      padding: "10px 14px",
-                      borderRadius: 14,
-                      gap: 6,
-                      outline: isEditing ? "2px solid var(--accent)" : undefined,
-                    }}
-                  >
-                    <div className="row wrap" style={{ gap: 8, alignItems: "center" }}>
-                      <b className="mono" style={{ fontSize: 13 }}>
-                        {k.key_ref}
-                      </b>
-                      {k.provider && (
-                        <span className="pill info" style={{ fontSize: 11 }}>
-                          {PROVIDER_LABEL[k.provider] ?? k.provider}
-                        </span>
-                      )}
-                      <span className="mono muted" style={{ fontSize: 12 }}>
-                        {k.masked}
-                      </span>
-                      <span className="pill" style={{ fontSize: 11 }}>
-                        {SOURCE_LABEL[k.source] ?? k.source}
-                      </span>
-                      <span className="grow" />
-                      <Btn
-                        size="xs"
-                        disabled={testingKeyRef === k.key_ref}
-                        onClick={() => void testKeyModels(k)}
-                        title="用该密钥与 Base URL 实时拉取一次模型列表验证连通性"
-                      >
-                        {testingKeyRef === k.key_ref ? "测试中…" : "测连通"}
-                      </Btn>
-                      <Btn
-                        size="xs"
-                        onClick={() => {
-                          setEditingKeyName(k.name);
-                          setEditingKeyRef(k.key_ref);
-                          setKeyName(k.name);
-                          setKeyProvider((k.provider || "openai_compatible") as ApiProviderKind);
-                          setKeyBaseUrl(k.base_url || "");
-                          setKeySecret("");
-                        }}
-                      >
-                        编辑
-                      </Btn>
-                      {k.source === "env" || k.source === "env_file" ? (
-                        <span
-                          className="muted"
-                          style={{ fontSize: 11 }}
-                          title="网页不会改你的 .env 文件或系统环境变量；要删除请手动去掉那一行"
-                        >
-                          在 .env 里删
-                        </span>
-                      ) : (
-                        <Btn
-                          size="xs"
-                          variant="danger"
-                          onClick={async () => {
-                            if (!armed) {
-                              setConfirmDelKey(k.key_ref);
-                              return;
-                            }
-                            setConfirmDelKey(null);
-                            try {
-                              const r = await api.god<{ deleted: boolean; reason?: string }>(
-                                "DELETE",
-                                `/api/v1/god/keys/${encodeURIComponent(k.name)}`,
-                              );
-                              if (editingKeyName === k.name) resetKeyForm();
-                              await refreshKeys();
-                              notifyVaultKeysChanged();
-                              if (r.deleted) toast(r.reason || `已删除 ${k.key_ref}`);
-                              else toast(r.reason || `${k.key_ref} 没有删掉`, "err");
-                            } catch (e) {
-                              toast(errorText(e), "err");
-                            }
-                          }}
-                        >
-                          {armed ? "确认删?" : "删除"}
-                        </Btn>
-                      )}
-                    </div>
-                    <div className="row between wrap" style={{ gap: 8, fontSize: 12 }}>
-                      <span className="mono muted ellipsis" style={{ maxWidth: 480 }} title={k.base_url || "官方默认地址"}>
-                        URL：{k.base_url || "官方默认地址（按协议自动匹配）"}
-                      </span>
-                      {refs > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setTab("models");
-                            setBrandFilter("all");
-                          }}
-                          style={{
-                            border: 0,
-                            background: "transparent",
-                            color: "var(--accent-deep)",
-                            fontSize: 11.5,
-                            cursor: "pointer",
-                            padding: 0,
-                          }}
-                        >
-                          被 {refs} 个模型模板引用 →
-                        </button>
-                      )}
-                    </div>
-                  </motion.div>
-                );
-              })}
-            </AnimatePresence>
-            {!keys.length && (
-              <div className="empty" style={{ padding: 14 }}>
-                还没有保存的接口密钥。在下方存入「名称 + 协议 + Base URL + Key」后，建房选密钥会自动带出地址并拉模型。
-              </div>
-            )}
-          </div>
-
-          <div
-            className="panel col"
-            style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", gap: 10 }}
-          >
-            <div className="row between">
-              <b style={{ fontSize: 13 }}>
-                {editingKeyName ? `编辑接口 · ${editingKeyRef || `vault:${editingKeyName}`}` : "新增接口与密钥（永久存本机）"}
-              </b>
-              {editingKeyName && (
-                <Btn size="xs" onClick={resetKeyForm}>
-                  取消编辑
-                </Btn>
-              )}
-            </div>
-            <div className="row wrap" style={{ gap: 10, alignItems: "flex-end" }}>
-              <div className="field" style={{ width: 195 }}>
-                <label>名称（同中转多 Key 请分别起名）</label>
-                <input
-                  className="input"
-                  disabled={!!editingKeyName}
-                  value={keyName}
-                  onChange={(e) => setKeyName(e.target.value)}
-                  placeholder="如 yp-gpt / yp-grok / bailian"
-                />
-                {!editingKeyName && keyName.trim() && !KEY_NAME_RE.test(keyName.trim()) && (
-                  <span style={{ fontSize: 11, color: "var(--danger)" }}>只能用字母（含中文）、数字、. _ -，不能有空格或 /</span>
-                )}
-                {!editingKeyName && keyName.trim() && keys.some((k) => k.name.toLowerCase() === keyName.trim().toLowerCase()) && (
-                  <span style={{ fontSize: 11, color: "var(--warn)" }}>
-                    已存在同名密钥，存入将覆盖它（不同 Key 请换个名字）
-                  </span>
-                )}
-              </div>
-              <div className="field grow">
-                <label>接口协议</label>
-                <div className="row wrap" style={{ gap: 6, height: 36, alignItems: "center" }}>
-                  {(["openai_compatible", "anthropic", "gemini"] as const).map((p) => (
-                    <Chip
-                      key={p}
-                      active={keyProvider === p}
-                      layoutGroup="vault-prov"
-                      onClick={() => setKeyProvider(p)}
-                    >
-                      {PROVIDER_LABEL[p]}
-                    </Chip>
-                  ))}
-                </div>
-              </div>
-            </div>
-            <div className="field">
-              <label>Base URL（中转站或兼容接口地址，留空走官方默认）</label>
-              <input
-                className="input mono"
-                value={keyBaseUrl}
-                onChange={(e) => setKeyBaseUrl(e.target.value)}
-                placeholder="如 https://ai.yp.mk/v1 或 https://dashscope.aliyuncs.com/compatible-mode/v1"
-              />
-            </div>
-            <div className="row" style={{ gap: 10, alignItems: "flex-end" }}>
-              <div className="field grow">
-                <label>API Key（前端永不回显明文）</label>
-                <input
-                  className="input mono"
-                  type="password"
-                  value={keySecret}
-                  onChange={(e) => setKeySecret(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && (editingKeyName || keySecret.trim())) {
-                      e.preventDefault();
-                      void saveKey();
-                    }
-                  }}
-                  placeholder={editingKeyName ? "留空保持原密钥不变，填写则更新" : "sk-…"}
-                  autoComplete="off"
-                />
-              </div>
-              <Btn
-                variant="primary"
-                disabled={savingKey || (!editingKeyName && !keySecret.trim())}
-                onClick={() => void saveKey()}
-                style={{ height: 38, padding: "0 18px" }}
-              >
-                {savingKey ? "保存中…" : editingKeyName ? "保存修改" : "永久存入"}
-              </Btn>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ─────────────── TAB 2: Per-Model Multi-Slot Presets ─────────────── */}
+      {/* ─────────────── TAB 1: Per-Model Multi-Slot Presets ─────────────── */}
       {tab === "models" && (
         <div className="col" style={{ gap: 12 }}>
           <div className="row between wrap" style={{ gap: 8 }}>
@@ -905,7 +583,7 @@ export function KeysDialog({
                   size="sm"
                   disabled={savingModel}
                   onClick={() => void autoBindModelPresetKeys()}
-                  title="按相同 Base URL 将「接口与密钥」里已存的 Key 自动绑定到未绑密钥的模型模板"
+                  title="按相同 Base URL 将本机已存密钥自动绑定到未绑密钥的模型模板"
                 >
                   一键补绑密钥 ({matchableModelPresets.length})
                 </Btn>
@@ -1005,7 +683,11 @@ export function KeysDialog({
                     vaultKeys={keys.map((k) => k.key_ref)}
                     vaultKeyEntries={keys}
                     hideLocalPresets
-                    inlineKeyPlaceholder="或直接粘贴 Key（保存模板时自动存入密钥库并绑定）"
+                    inlineKeyPlaceholder={
+                      modelDraft.apiCfg.key_ref
+                        ? "粘贴新 Key 可直接更换（留空沿用当前已存密钥）"
+                        : "直接粘贴 API Key（保存模板时自动安全存本机）"
+                    }
                     onChange={(p) => setModelDraft((c) => (c ? { ...c, apiCfg: { ...c.apiCfg, ...p } } : c))}
                     onModelChange={(model) =>
                       setModelDraft((c) =>
@@ -1023,7 +705,7 @@ export function KeysDialog({
                 ) : null}
                 <div className="row between">
                   <span className="muted" style={{ fontSize: 11.5 }}>
-                    模板只保存接口引用（如 <span className="kbd">vault:yp</span>），绝不保存明文 Key
+                    明文 Key 自动隔离存在本机，模板只保留引用，不会写进浏览器缓存
                   </span>
                   <Btn variant="primary" size="sm" disabled={savingModel || !modelDraft.name.trim()} onClick={() => void commitModelDraft()}>
                     {savingModel ? "保存中…" : modelDraft.id ? "覆盖保存" : "保存模板"}
@@ -1158,7 +840,7 @@ export function KeysDialog({
                       variant="primary"
                       disabled={busy}
                       onClick={() => void autoBindLineupKeys(lp)}
-                      title="按相同 Base URL 将「接口与密钥」里已存的 Key 自动绑定到未绑密钥的席位"
+                      title="按相同 Base URL 将本机已存密钥自动绑定到未绑密钥的席位"
                     >
                       一键补绑密钥 ({matchableCount})
                     </Btn>
