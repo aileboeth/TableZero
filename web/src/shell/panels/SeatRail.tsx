@@ -186,8 +186,8 @@ export function SeatRail({
                   marginTop: 5,
                   fontSize: 11,
                   color: "var(--danger)",
-                  background: "#fbf1ee",
-                  border: "1px solid #ecd0c9",
+                  background: "var(--danger-soft)",
+                  border: "1px solid var(--danger-line)",
                   borderRadius: 6,
                   padding: "2px 7px",
                 }}

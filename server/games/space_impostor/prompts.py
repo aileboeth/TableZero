@@ -11,7 +11,9 @@ from server.games.space_impostor.map_graph import (
     VENT_NETWORKS,
     get_room_name,
 )
-from server.games.space_impostor.roles import get_role_spec
+from server.games.space_impostor.roles import FACTIONS_META, get_role_spec
+
+_FACTION_LABELS = {f["id"]: f["label"] for f in FACTIONS_META}
 
 _SPACE_MINDGAMES_TACTICS = (
     "   - **内鬼反直觉伪装**：别见人就刀！偶尔留活口同房同行制造“有机会刀却没刀”的免费保镖；善用关灯错位刀、监控红灯前合规刷白或反咬监控位、借反应堆倒计时拆散抱团制造混乱时间线。\n"
@@ -125,7 +127,7 @@ def render_private_brief(state: dict[str, Any], seat_id: str) -> str:
 
     lines = [
         f"【绝密身份简报 — 仅 {seat['name']}（{seat_id}）可见】",
-        f"- 你的真实身份：{spec.display_name}（role={role_id}，阵营={spec.faction}）",
+        f"- 你的真实身份：{spec.display_name}（{_FACTION_LABELS.get(spec.faction, spec.faction)}）",
         f"- 核心目标：{spec.brief_summary}",
         f"- 初始出生房间：{seat['room']}（{get_room_name(seat['room'])}）",
     ]

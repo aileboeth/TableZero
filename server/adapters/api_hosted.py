@@ -101,6 +101,62 @@ def _is_allowed_env_key_name(name: str) -> bool:
     return bool(name) and name.strip().upper().endswith("_API_KEY")
 
 
+# Vendor hosts each *implicit* default env key may be sent to. A seat that names no key
+# explicitly falls back to e.g. `env:OPENAI_API_KEY`; that fallback must never carry an
+# official key to a third-party relay just because the seat has a custom Base URL.
+_IMPLICIT_ENV_KEY_HOSTS: dict[str, tuple[str, ...]] = {
+    "OPENAI_API_KEY": ("openai.com",),
+    "ANTHROPIC_API_KEY": ("anthropic.com",),
+    "GEMINI_API_KEY": ("googleapis.com",),
+    "GOOGLE_API_KEY": ("googleapis.com",),
+    "XAI_API_KEY": ("x.ai",),
+    "DEEPSEEK_API_KEY": ("deepseek.com",),
+    "OPENROUTER_API_KEY": ("openrouter.ai",),
+}
+
+
+def _url_host(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _implicit_env_ref_allowed(ref: str, url: str) -> bool:
+    """True when an implicit default env key `ref` may be sent to `url`."""
+    if _is_loopback_url(url):
+        return True
+    name = ref.split(":", 1)[-1].strip().upper()
+    suffixes = _IMPLICIT_ENV_KEY_HOSTS.get(name)
+    host = _url_host(url)
+    if not suffixes or not host:
+        return False
+    return any(host == s or host.endswith("." + s) for s in suffixes)
+
+
+def _vault_bound_base_url(key_vault: Any, key_ref: str | None) -> str:
+    """Base URL a vault key is bound to ("" when the key carries no URL).
+
+    A key's bound URL is authoritative: requests made with that key always go there,
+    whatever Base URL a seat or template copied earlier. Editing the URL once in the
+    vault therefore updates every template, and a key never leaks to another relay.
+    """
+    if key_vault is None or not key_ref or not key_ref.strip():
+        return ""
+    meta_fn = getattr(key_vault, "get_key_meta", None)
+    if not callable(meta_fn):
+        return ""
+    meta = meta_fn(key_ref)
+    if isinstance(meta, dict) and isinstance(meta.get("base_url"), str):
+        return meta["base_url"].strip().rstrip("/")
+    return ""
+
+
+EPHEMERAL_KEY_PREFIX = "_inline_"
+# Any letters (incl. Chinese such as 百炼), digits, `.`, `_`, `-`; no `/`, spaces or other URL-breaking chars.
+KEY_NAME_RE = re.compile(r"^[\w.\-]{1,64}$")
+
+
 # ============================================================================
 # KeyVault (In-Memory + .env.local / .env / os.environ, never SQLite/JSONL)
 # ============================================================================
@@ -321,9 +377,18 @@ class KeyVault:
         if not normalized:
             raise ValueError("key_name must not be empty")
         clean_secret = (api_key or "").strip().replace("\r", "").replace("\n", "")
+        # Editing only URL/provider of a key that lives in `.env` / environment: adopt its
+        # current secret so the entry becomes a normal local vault key carrying the new meta.
+        env_secret = ""
+        if not clean_secret and _is_allowed_env_key_name(normalized):
+            env_secret = self._lookup_env_files(normalized) or os.environ.get(normalized) or ""
         with self._lock:
             if not clean_secret:
-                existing = self._memory_keys.get(normalized) or self._persisted_keys.get(normalized) or ""
+                existing = (
+                    self._memory_keys.get(normalized)
+                    or self._persisted_keys.get(normalized)
+                    or env_secret
+                )
                 if not existing:
                     raise ValueError("api_key must not be empty")
                 clean_secret = existing
@@ -529,23 +594,35 @@ class KeyVault:
 
         return list(seen.values())
 
+    def has_named_entry(self, key_name: str) -> bool:
+        """True when `key_name` is a vault entry (memory or local file), not only `.env`/environment."""
+        _, name = self._strip_ref_prefix(key_name)
+        with self._lock:
+            return name in self._memory_keys or name in self._persisted_keys
+
     def delete_key(self, key_name: str) -> bool:
+        """Delete a vault key (memory + `data/key_vault.json`).
+
+        Keys that come only from `.env` / `.env.local` / the environment are the user's own
+        files and are never edited from here; for those this returns False. A `.env.local`
+        line is removed only when the same name was also persisted through this vault
+        (`persist_env_local=True` writes both).
+        """
         _, name = self._strip_ref_prefix(key_name)
         existed = False
         with self._lock:
+            was_persisted = name in self._persisted_keys
             if name in self._memory_keys:
                 del self._memory_keys[name]
                 existed = True
             if name in self._key_meta:
                 del self._key_meta[name]
-            if name in self._persisted_keys:
+            if was_persisted:
                 del self._persisted_keys[name]
                 self._save_local_vault_unlocked()
                 existed = True
-            if name in self._env_file_cache:
-                del self._env_file_cache[name]
-            if self._remove_env_local_entry(name):
-                existed = True
+                if self._remove_env_local_entry(name):
+                    self._env_file_cache.pop(name, None)
         return existed
 
 
@@ -1198,10 +1275,29 @@ class ApiHostedSeatAdapter:
     # HTTP Client & Key Resolution
     # ------------------------------------------------------------------
 
+    def _has_inline_key(self) -> bool:
+        return bool(self.profile.api_key and self.profile.api_key.strip())
+
+    def _effective_base_url(self) -> str:
+        """Where requests go: the URL bound to the seat's vault key wins over the seat copy."""
+        if not self._has_inline_key():
+            bound = _vault_bound_base_url(self._key_vault, self.profile.api_key_ref)
+            if bound:
+                return bound
+        return self.profile.resolved_base_url()
+
     def _resolve_api_key(self) -> str:
-        if self.profile.api_key and self.profile.api_key.strip():
-            return self.profile.api_key.strip()
+        if self._has_inline_key():
+            return str(self.profile.api_key).strip()
+        explicit_ref = (self.profile.api_key_ref or "").strip()
         ref = self.profile.resolved_api_key_ref()
+        base_url = self._effective_base_url()
+        if not explicit_ref and not _implicit_env_ref_allowed(ref, base_url):
+            raise ArenaError(
+                ErrorCode.ERR_UNAUTHORIZED,
+                f"座位接口 {_url_host(base_url) or base_url} 没有绑定密钥。为防止把默认环境变量 "
+                f"{ref.split(':', 1)[-1]} 里的官方 Key 发给第三方地址，请在座位上选择密钥库里的密钥或粘贴 Key。",
+            )
         if self._key_vault is not None:
             val = self._key_vault.get_key(ref)
             if val:
@@ -1213,15 +1309,21 @@ class ApiHostedSeatAdapter:
                 if val:
                     return val
         # Allow keyless local OpenAI-compatible servers (Ollama / llama.cpp / local mock tests)
-        if not self.profile.api_key_ref and _is_loopback_url(self.profile.resolved_base_url()):
+        if not explicit_ref and _is_loopback_url(base_url):
             return "local-no-key"
+        if ref.split(":", 1)[-1].strip().startswith(EPHEMERAL_KEY_PREFIX):
+            raise ArenaError(
+                ErrorCode.ERR_UNAUTHORIZED,
+                "这个座位用的是开局时临时粘贴的 Key，服务重启后它已失效（临时 Key 只存在内存里）。"
+                "请在上帝面板对该座位「接管 / 换控制器」，重新选择密钥库里的密钥或再粘贴一次。",
+            )
         raise ArenaError(
             ErrorCode.ERR_UNAUTHORIZED,
             f"API key not found for ref '{ref}'. Configure it via KeyVault or .env.",
         )
 
     def _build_httpx_client(self) -> httpx.AsyncClient:
-        base_url = self.profile.resolved_base_url()
+        base_url = self._effective_base_url()
         mode = self.profile.proxy_mode
         if _is_loopback_url(base_url) and mode != "custom":
             mode = "direct"
@@ -1504,13 +1606,7 @@ class ApiHostedSeatAdapter:
         packet: TurnPacket,
     ) -> StreamCallResult:
         api_key = self._resolve_api_key()
-        base_url = self.profile.resolved_base_url()
-        if not self.profile.base_url and self.profile.api_key_ref and self._key_vault is not None:
-            meta_fn = getattr(self._key_vault, "get_key_meta", None)
-            if callable(meta_fn):
-                vault_meta = meta_fn(self.profile.api_key_ref)
-                if isinstance(vault_meta, dict) and vault_meta.get("base_url"):
-                    base_url = str(vault_meta["base_url"]).rstrip("/")
+        base_url = self._effective_base_url()
         sem = _get_endpoint_semaphore(self.profile.provider, base_url, self.profile.concurrency_limit)
         backoff_schedule = (2.0, 5.0, 12.0)
         max_retries = max(0, int(self.profile.max_retries))
@@ -2097,17 +2193,6 @@ def _is_probable_chat_model(model_id: str) -> bool:
     return not any(tok in low for tok in _NON_CHAT_MODEL_SUBSTRINGS)
 
 
-_OFFICIAL_PROVIDER_BASE_URLS: dict[str, frozenset[str]] = {
-    "openai_compatible": frozenset({"https://api.openai.com", "https://api.openai.com/v1"}),
-    "anthropic": frozenset({"https://api.anthropic.com", "https://api.anthropic.com/v1"}),
-    "gemini": frozenset(
-        {
-            "https://generativelanguage.googleapis.com",
-            "https://generativelanguage.googleapis.com/v1beta",
-        }
-    ),
-}
-
 
 async def discover_provider_models(
     *,
@@ -2131,12 +2216,11 @@ async def discover_provider_models(
     explicit_ref = (api_key_ref or "").strip() or None
     explicit_inline = (inline_api_key or "").strip() or None
 
-    if not cleaned_base and explicit_ref and key_vault is not None:
-        meta_fn = getattr(key_vault, "get_key_meta", None)
-        if callable(meta_fn):
-            vault_meta = meta_fn(explicit_ref)
-            if isinstance(vault_meta, dict) and vault_meta.get("base_url"):
-                cleaned_base = str(vault_meta["base_url"]).rstrip("/")
+    # A vault key bound to a URL is only ever sent to that URL.
+    if explicit_ref and not explicit_inline:
+        bound = _vault_bound_base_url(key_vault, explicit_ref)
+        if bound:
+            cleaned_base = bound
 
     profile = ApiSeatProfile(
         provider=provider,
@@ -2147,8 +2231,6 @@ async def discover_provider_models(
         proxy_mode=proxy_mode,
     )
     resolved_base = profile.resolved_base_url()
-    official_bases = _OFFICIAL_PROVIDER_BASE_URLS.get(provider, frozenset())
-    is_custom_base = bool(cleaned_base) and cleaned_base.lower() not in official_bases
 
     # Strict key selection: never guess keys from URL substrings or sole-vault-key fallback
     resolved_key: str | None = None
@@ -2166,7 +2248,7 @@ async def discover_provider_models(
                 ErrorCode.ERR_UNAUTHORIZED,
                 f"所选密钥引用 '{explicit_ref}' 未找到或不受支持（环境变量引用必须以 _API_KEY 结尾）。",
             )
-    elif not is_custom_base:
+    elif _implicit_env_ref_allowed(profile.resolved_api_key_ref(), resolved_base):
         default_ref = profile.resolved_api_key_ref()
         if key_vault is not None:
             resolved_key = key_vault.get_key(default_ref)

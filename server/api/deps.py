@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -44,6 +45,49 @@ class AppContext:
 
 def get_ctx(request: Request) -> AppContext:
     return request.app.state.ctx
+
+
+def isolate_inline_key(ctx: AppContext, adapter_config: dict[str, Any] | None, slot_hint: str) -> dict[str, Any]:
+    """Move a pasted raw key out of a seat config into its own in-memory vault slot.
+
+    Every route that accepts seat configs (create, handoff, generic command, fork) must use
+    this, so a raw key never sits in seat config and never overwrites a shared named key.
+    The slot lives in memory only: after a restart the seat must be handed a key again.
+    """
+    cfg = dict(adapter_config or {})
+    inline_key = cfg.pop("inline_api_key", None)
+    alt_key = cfg.pop("api_key", None)
+    raw = inline_key if isinstance(inline_key, str) and inline_key.strip() else alt_key
+    if isinstance(raw, str) and raw.strip():
+        safe_hint = "".join(ch for ch in slot_hint if ch.isalnum() or ch in "_-")[:48] or "seat"
+        name = f"_inline_{safe_hint}_{secrets.token_hex(3)}"
+        ctx.key_vault.set_key(name, raw.strip(), persist_local=False)
+        cfg["api_key_ref"] = f"vault:{name}"
+    return cfg
+
+
+def is_token_handout_allowed(request: Request, settings: Settings) -> bool:
+    """Only hand the god token to this server's own pages.
+
+    Browsers send `Origin` on every cross-origin fetch. Without this check any other page on
+    localhost (another dev server, another local tool) could read the token through the
+    permissive loopback CORS rule and then use the stored keys.
+    """
+    origin = request.headers.get("origin")
+    if origin is None:
+        return True
+    value = origin.strip().rstrip("/")
+    if not value or value.lower() == "null":
+        return False
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    own_host = (request.headers.get("host") or "").strip().lower()
+    if parts.netloc.lower() == own_host and parts.scheme.lower() in ("http", "https"):
+        return True
+    allowed = {o.strip().rstrip("/").lower() for o in settings.dev_cors_origins}
+    return value.lower() in allowed
 
 
 def is_loopback_host(host: str | None) -> bool:

@@ -113,7 +113,7 @@ export function Timeline({
               height: 6,
               borderRadius: 6,
               background: m.tone === "danger" ? "var(--danger)" : m.tone === "warn" ? "var(--warn)" : "var(--accent)",
-              boxShadow: "0 0 0 2px #ffffff",
+              boxShadow: "0 0 0 2px var(--surface)",
             }}
           />
         ))}
@@ -129,7 +129,7 @@ export function Timeline({
             width: 18,
             height: 18,
             borderRadius: 18,
-            background: "#ffffff",
+            background: "var(--surface)",
             border: "3px solid var(--ink)",
             boxShadow: "0 2px 6px rgba(20,20,19,0.2)",
           }}

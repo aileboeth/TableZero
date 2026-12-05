@@ -280,7 +280,7 @@ function CardForm({ card, seats, onClose, onFire }: { card: GodCardSpec; seats: 
           layoutId={`gc-${card.card_id}`}
           className="panel"
           transition={spring.fluid}
-          style={{ width: "min(560px, calc(100vw - 32px))", borderRadius: 18, padding: 22, pointerEvents: "auto", background: "#ffffff", boxShadow: "var(--shadow-2)", maxHeight: "86vh", overflow: "auto" }}
+          style={{ width: "min(560px, calc(100vw - 32px))", borderRadius: 18, padding: 22, pointerEvents: "auto", background: "var(--surface)", boxShadow: "var(--shadow-2)", maxHeight: "86vh", overflow: "auto" }}
         >
           <motion.div layout="position" className="row between">
             <b style={{ fontSize: 18 }}>{card.name}</b>

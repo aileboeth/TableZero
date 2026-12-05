@@ -68,6 +68,18 @@ export function schemaDefaults(schema: JsonSchema): Record<string, unknown> {
 
 const shortDesc = (d?: string) => (d ? d.replace(/[（(].*?[)）]/g, "").split(/[。.;；]/)[0] : "");
 
+/** Human label for a config field and value, e.g. "停电冻结任务：开" (for summaries of overrides). */
+export function describeSetting(schema: JsonSchema, key: string, value: unknown, labels?: FormLabels): string {
+  const raw = schema.properties?.[key];
+  const s = raw ? resolveRef(schema, raw) : ({} as JsonSchema);
+  const label = labels?.fields?.[key] ?? s.title ?? (shortDesc(s.description) || key);
+  let shown: string;
+  if (typeof value === "boolean") shown = value ? "开" : "关";
+  else if (value === null || value === undefined) shown = "无";
+  else shown = labels?.enums?.[`${key}.${String(value)}`] ?? labels?.enums?.[String(value)] ?? String(value);
+  return `${label}：${shown}`;
+}
+
 export function isSeatField(name: string) {
   return /(^|_)seat(_|$)|seat_id|target|^seat_[ab]$|audience|vote/.test(name);
 }

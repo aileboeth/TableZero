@@ -1,5 +1,6 @@
 import { useEffect, useReducer, useRef } from "react";
 import { ApiError, api, wsUrl } from "./client";
+import { humanizeDeep, seatNamesFrom, type SeatNames } from "./seatText";
 import type {
   ActionSpec,
   Bookmark,
@@ -430,6 +431,7 @@ export function useMatchFeed(
     let retry = 0;
     let ping: number | undefined;
     let timer: number | undefined;
+    let seatNames: SeatNames = new Map();
 
     const scheduleReconnect = () => {
       if (closed) return;
@@ -492,8 +494,11 @@ export function useMatchFeed(
       };
       sock.onmessage = (msg) => {
         try {
-          const f = JSON.parse(msg.data) as WsFrame;
-          if (f.frame_type === "pong") return;
+          const raw = JSON.parse(msg.data) as WsFrame;
+          if (raw.frame_type === "pong") return;
+          const seats = raw.payload?.match?.seats;
+          if (Array.isArray(seats) && seats.length) seatNames = seatNamesFrom(seats);
+          const f = humanizeDeep(raw, seatNames);
           dispatch({ t: "frame", f });
           if (
             role === "seat" &&

@@ -392,7 +392,7 @@ class ReplayEngine:
             for ev in grp_events:
                 seat = seat_map.get(ev.actor_seat_id or "")
                 actor = html.escape(seat.display_name if seat else (ev.actor_seat_id or "系统"))
-                color = html.escape(seat.avatar_color if seat else "#22D3EE")
+                color = html.escape(seat.avatar_color if seat else "#6B6A64")
                 if ev.event_type == "core.thought_recorded":
                     txt = html.escape(str(ev.payload.get("inner_thought", "")))
                     items_html.append(
@@ -431,31 +431,32 @@ class ReplayEngine:
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>TableZero 离线战报 · {html.escape(match.title)}</title>
 <style>
-  :root {{ color-scheme: dark; }}
-  body {{ margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:#070B14; color:#E2E8F0; line-height:1.6; }}
-  .wrap {{ max-width:980px; margin:0 auto; padding:28px 20px 60px; }}
-  header {{ background:#0E1526; border:1px solid rgba(34,211,238,.25); border-radius:16px; padding:20px 24px; margin-bottom:20px; }}
-  h1 {{ margin:0 0 8px; font-size:22px; color:#F8FAFC; }}
-  .sub {{ font-size:13px; color:#94A3B8; display:flex; gap:14px; flex-wrap:wrap; }}
+  :root {{ color-scheme: light; }}
+  body {{ margin:0; font-family: "MiSans", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif; background:#FAF9F5; color:#141413; line-height:1.6; }}
+  .wrap {{ max-width:980px; margin:0 auto; padding:36px 20px 60px; }}
+  header {{ background:#FFFFFF; border:1px solid #E8E6DC; border-radius:18px; padding:22px 26px; margin-bottom:20px; }}
+  h1, h3 {{ font-family: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif; font-weight:500; letter-spacing:-0.01em; }}
+  h1 {{ margin:0 0 8px; font-size:26px; }}
+  .sub {{ font-size:13px; color:#6B6A64; display:flex; gap:14px; flex-wrap:wrap; }}
   .seats {{ display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }}
-  .seat-chip {{ display:inline-flex; align-items:center; gap:6px; background:rgba(15,23,42,.85); border:1px solid rgba(148,163,184,.2); border-radius:999px; padding:4px 12px; font-size:13px; }}
+  .seat-chip {{ display:inline-flex; align-items:center; gap:6px; background:#FAF9F5; border:1px solid #E8E6DC; border-radius:999px; padding:4px 12px; font-size:13px; }}
   .dot {{ width:9px; height:9px; border-radius:50%; display:inline-block; }}
-  .meta {{ color:#94A3B8; font-size:12px; }}
-  .outcome {{ margin-top:12px; padding:10px 14px; border-radius:10px; background:rgba(16,185,129,.12); border:1px solid rgba(16,185,129,.4); color:#6EE7B7; font-weight:600; }}
+  .meta {{ color:#6B6A64; font-size:12px; }}
+  .outcome {{ margin-top:14px; padding:10px 14px; border-radius:10px; background:#F0EEE6; border:1px solid #D9D6CA; color:#141413; font-weight:600; }}
   .toolbar {{ display:flex; gap:10px; align-items:center; margin-bottom:16px; }}
-  button {{ background:#16223A; color:#E2E8F0; border:1px solid rgba(34,211,238,.35); border-radius:8px; padding:6px 14px; cursor:pointer; font-size:13px; }}
-  button:hover {{ background:#1E2E4E; }}
-  .card {{ background:#0E1526; border:1px solid rgba(148,163,184,.18); border-radius:14px; padding:14px 18px; margin-bottom:16px; }}
-  details {{ background:#0E1526; border:1px solid rgba(148,163,184,.18); border-radius:12px; margin-bottom:12px; overflow:hidden; }}
-  summary {{ padding:12px 16px; cursor:pointer; font-weight:600; color:#22D3EE; background:rgba(15,23,42,.6); }}
+  button {{ background:#FFFFFF; color:#141413; border:1px solid #D9D6CA; border-radius:8px; padding:6px 14px; cursor:pointer; font-size:13px; }}
+  button:hover {{ background:#F0EEE6; }}
+  .card {{ background:#FFFFFF; border:1px solid #E8E6DC; border-radius:14px; padding:14px 18px; margin-bottom:16px; }}
+  details {{ background:#FFFFFF; border:1px solid #E8E6DC; border-radius:12px; margin-bottom:12px; overflow:hidden; }}
+  summary {{ padding:12px 16px; cursor:pointer; font-weight:600; color:#C6613F; background:#FDFCF9; }}
   .events-list {{ padding:10px 16px 14px; display:flex; flex-direction:column; gap:8px; }}
-  .event {{ display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,.55); font-size:14px; }}
-  .event.thought {{ background:rgba(245,158,11,.08); border-left:3px solid #F59E0B; font-style:italic; }}
+  .event {{ display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; padding:8px 10px; border-radius:8px; background:#FAF9F5; font-size:14px; }}
+  .event.thought {{ background:#FDF6EC; border-left:3px solid #D97757; font-style:italic; }}
   .hide-thoughts .event.thought {{ display:none; }}
-  .seq {{ font-family:ui-monospace, monospace; font-size:12px; color:#64748B; }}
-  .badge {{ font-size:12px; padding:1px 8px; border-radius:999px; border:1px solid; font-weight:600; }}
-  .etype {{ font-family:ui-monospace, monospace; font-size:11px; color:#94A3B8; }}
-  .body {{ color:#F1F5F9; flex:1; min-width:200px; }}
+  .seq {{ font-family:ui-monospace, monospace; font-size:12px; color:#9C9A92; }}
+  .badge {{ font-size:12px; padding:1px 8px; border-radius:999px; border:1px solid; font-weight:600; background:#FFFFFF; }}
+  .etype {{ font-family:ui-monospace, monospace; font-size:11px; color:#9C9A92; }}
+  .body {{ color:#3D3D3A; flex:1; min-width:200px; }}
 </style>
 </head>
 <body>
@@ -476,7 +477,7 @@ class ReplayEngine:
     <button onclick="document.querySelectorAll('details').forEach(d=>d.open=true)">全部展开</button>
     <button onclick="document.querySelectorAll('details').forEach(d=>d.open=false)">全部折叠</button>
   </div>
-  {f'<div class="card"><h3 style="margin:0 0 8px;color:#F59E0B;">高光时刻</h3><ul style="margin:0;padding-left:20px;">{hl_html}</ul></div>' if hl_html else ''}
+  {f'<div class="card"><h3 style="margin:0 0 8px;color:#C6613F;">高光时刻</h3><ul style="margin:0;padding-left:20px;">{hl_html}</ul></div>' if hl_html else ''}
   {"".join(sections_html)}
 </div>
 </body>

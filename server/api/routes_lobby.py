@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import secrets
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -14,6 +13,8 @@ from server.api.deps import (
     format_seat_prompt_bundle,
     get_ctx,
     is_loopback_host,
+    is_token_handout_allowed,
+    isolate_inline_key,
     require_god,
     resolve_request_base_url,
 )
@@ -48,6 +49,8 @@ async def get_bootstrap(request: Request, ctx: AppContext = Depends(get_ctx)) ->
     client_host = request.client.host if request.client else None
     if not is_loopback_host(client_host):
         raise ForbiddenSeatError("Bootstrap endpoint is restricted to local loopback.")
+    if not is_token_handout_allowed(request, ctx.settings):
+        raise ForbiddenSeatError("Bootstrap only answers this server's own pages (cross-origin request refused).")
     return {
         "ok": True,
         "god_token": ctx.settings.god_token,
@@ -101,19 +104,11 @@ async def create_match(
     request: Request,
     ctx: AppContext = Depends(require_god),
 ) -> dict[str, Any]:
-    # Support inline runtime API keys passed during match setup (store in memory KeyVault, strip from config)
+    # Pasted runtime API keys go to their own in-memory vault slots, never into seat config
     seats_payload: list[dict[str, Any]] = []
     for idx, s in enumerate(body.seats, start=1):
         seat_dict = s.model_dump(mode="python")
-        cfg = dict(seat_dict.get("adapter_config") or {})
-        inline_key = cfg.pop("inline_api_key", None) or cfg.pop("api_key", None)
-        if isinstance(inline_key, str) and inline_key.strip():
-            # Always isolate pasted inline keys into a unique ephemeral memory slot;
-            # NEVER overwrite a shared named KeyVault entry!
-            ephemeral_name = f"_inline_create_{idx}_{secrets.token_hex(3)}"
-            ctx.key_vault.set_key(ephemeral_name, inline_key.strip(), persist_local=False)
-            cfg["api_key_ref"] = f"vault:{ephemeral_name}"
-        seat_dict["adapter_config"] = cfg
+        seat_dict["adapter_config"] = isolate_inline_key(ctx, seat_dict.get("adapter_config"), f"create_{idx}")
         seats_payload.append(seat_dict)
 
     actor, plain_tokens = await ctx.match_manager.create_match(

@@ -12,7 +12,7 @@ import { getStage, type BotArchetypeOption } from "../stage/registry";
 import { Avatar, useToast } from "../ui/kit";
 import { ApiModelFields, rememberApiEndpoint, type ApiProvider, type ReasoningEffort } from "../ui/ApiModelFields";
 import { Btn, Cascade, CascadeItem, Chip, Odometer, Segmented, Toggle, spring } from "../ui/motion";
-import { SchemaForm } from "../ui/SchemaForm";
+import { describeSetting, SchemaForm } from "../ui/SchemaForm";
 
 const LINEUP_CACHE_KEY = "tz.lineups.cache.v1";
 const LAST_LINEUP_KEY = "tz.lastLineup.v1";
@@ -722,17 +722,6 @@ export function GameSetup({ gameId }: { gameId: string }) {
         boxShadow: "0 40px 120px -30px rgba(15,23,42,0.35)",
       }}
     >
-      {Emblem && (
-        <motion.div
-          initial={{ opacity: 0, scale: 0.9 }}
-          animate={{ opacity: 0.55, scale: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ ...spring.page, delay: 0.05 }}
-          style={{ position: "absolute", right: -60, top: -60, pointerEvents: "none" }}
-        >
-          <Emblem size={520} />
-        </motion.div>
-      )}
       <motion.div
         className="scroll"
         style={{ position: "absolute", inset: "0 0 76px 0" }}
@@ -741,7 +730,33 @@ export function GameSetup({ gameId }: { gameId: string }) {
         exit={{ opacity: 0, transition: { duration: 0.1 } }}
       >
         <div style={{ maxWidth: 1180, margin: "0 auto", padding: "22px 28px 40px", position: "relative" }}>
-          <div className="row between" style={{ marginBottom: 30 }}>
+          {Emblem && (
+            // Hero art sits in the free space right of the description, below the toolbar,
+            // and never under buttons or the right-hand column.
+            <motion.div
+              className="setup-hero-art"
+              initial={{ opacity: 0, scale: 0.94 }}
+              animate={{ opacity: 0.6, scale: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ ...spring.page, delay: 0.05 }}
+              style={{
+                position: "absolute",
+                right: 28,
+                top: 84,
+                width: 300,
+                height: 190,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                overflow: "hidden",
+                pointerEvents: "none",
+                zIndex: 0,
+              }}
+            >
+              <Emblem size={270} />
+            </motion.div>
+          )}
+          <div className="row between" style={{ marginBottom: 30, position: "relative", zIndex: 1 }}>
             <Btn onClick={() => go({ name: "lobby" })}>← 返回大厅</Btn>
             <div className="row" style={{ gap: 10 }}>
               <Btn size="sm" onClick={() => setVaultModal({ tab: "keys" })}>
@@ -756,7 +771,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
           <motion.h1 layoutId={`game-title-${gameId}`} style={{ fontSize: "clamp(32px,4.4vw,52px)", margin: 0, fontWeight: 740, letterSpacing: "-0.02em", display: "inline-block" }}>
             {m?.name ?? gameId}
           </motion.h1>
-          <p className="dim" style={{ maxWidth: 720, fontSize: 14.5, marginTop: 12 }}>
+          <p className={Emblem ? "dim setup-hero-desc" : "dim"} style={{ maxWidth: Emblem ? undefined : 720, fontSize: 14.5, marginTop: 12, position: "relative", zIndex: 1 }}>
             {m?.description}
           </p>
 
@@ -788,7 +803,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
                               borderRadius: 18,
                               position: "relative",
                               outline: on ? "2px solid var(--accent)" : undefined,
-                              background: on ? "#fbf3ee" : undefined,
+                              background: on ? "var(--accent-wash)" : undefined,
                             }}
                           >
                             <div className="row between">
@@ -827,8 +842,8 @@ export function GameSetup({ gameId }: { gameId: string }) {
                   {!showAdvanced && Object.keys(overrides).length > 0 && (
                     <div className="row wrap" style={{ gap: 6 }}>
                       {Object.entries(overrides).map(([k, v]) => (
-                        <span key={k} className="pill info mono">
-                          {k}={String(v)}
+                        <span key={k} className="pill info" title={`${k}=${String(v)}`}>
+                          {describeSetting(m.config_schema, k, v, stage?.labels)}
                         </span>
                       ))}
                     </div>
@@ -1007,8 +1022,8 @@ export function GameSetup({ gameId }: { gameId: string }) {
                                 display: "flex",
                                 alignItems: "stretch",
                                 borderRadius: 10,
-                                border: `1px solid ${armed ? "#ecd0c9" : active ? "var(--accent)" : "var(--line)"}`,
-                                background: active ? "#fbf3ee" : "#ffffff",
+                                border: `1px solid ${armed ? "var(--danger-line)" : active ? "var(--accent)" : "var(--line)"}`,
+                                background: active ? "var(--accent-wash)" : "var(--surface)",
                                 overflow: "hidden",
                                 transition: "border-color 0.15s, background 0.15s",
                               }}
@@ -1109,7 +1124,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
                                     ...cardIconBtn,
                                     width: armed ? 44 : 28,
                                     color: armed ? "var(--danger)" : "var(--tx-3)",
-                                    background: armed ? "#fbf1ee" : "transparent",
+                                    background: armed ? "var(--danger-soft)" : "transparent",
                                     fontSize: armed ? 11.5 : 14,
                                     fontWeight: armed ? 600 : 400,
                                     cursor: deletingId === lp.id ? "not-allowed" : "pointer",
@@ -1540,8 +1555,8 @@ function SeatEditor({
                   display: "inline-flex",
                   alignItems: "center",
                   borderRadius: 8,
-                  border: `1px solid ${armed ? "#ecd0c9" : on ? effectiveBrandMeta.color : "var(--line)"}`,
-                  background: armed ? "#fbf1ee" : on ? `${effectiveBrandMeta.color}16` : "#ffffff",
+                  border: `1px solid ${armed ? "var(--danger-line)" : on ? effectiveBrandMeta.color : "var(--line)"}`,
+                  background: armed ? "var(--danger-soft)" : on ? `${effectiveBrandMeta.color}16` : "var(--surface)",
                   overflow: "hidden",
                   maxWidth: 230,
                 }}
@@ -1668,7 +1683,7 @@ function SeatEditor({
               title={`用当前参数覆盖保存「${activeModelPreset.name}」`}
               style={{
                 border: "1px solid var(--line)",
-                background: "#ffffff",
+                background: "var(--surface)",
                 color: "var(--tx-1)",
                 borderRadius: 7,
                 height: 22,
@@ -1686,7 +1701,7 @@ function SeatEditor({
             title={`在密钥与模板库中查看/管理「${effectiveBrandMeta.display_name}」的全部模板`}
             style={{
               border: "1px solid var(--line)",
-              background: "#ffffff",
+              background: "var(--surface)",
               color: "var(--tx-2)",
               borderRadius: 7,
               height: 22,
@@ -1708,7 +1723,7 @@ function SeatEditor({
             }}
             style={{
               border: `1px solid ${saveSlotOpen ? "var(--accent)" : "var(--line)"}`,
-              background: saveSlotOpen ? "#fbf3ee" : "#ffffff",
+              background: saveSlotOpen ? "var(--accent-wash)" : "var(--surface)",
               color: saveSlotOpen ? "var(--accent-deep)" : "var(--tx-1)",
               borderRadius: 7,
               height: 22,

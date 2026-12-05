@@ -95,7 +95,7 @@ export function BottomSheet({
           borderTopRightRadius: radius,
           display: "flex",
           flexDirection: "column",
-          background: "linear-gradient(180deg, #ffffff, #f6f8fd)",
+          background: "var(--surface)",
           boxShadow: "0 -12px 50px -18px rgba(15,23,42,0.28)",
           touchAction: "none",
         }}

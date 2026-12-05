@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from server.api.deps import (
     AppContext,
     is_loopback_host,
+    is_token_handout_allowed,
     is_valid_host_header,
     is_valid_ws_origin,
     resolve_request_base_url,
@@ -598,17 +599,17 @@ def _mount_spa_routes(app: FastAPI, cfg: Settings) -> None:
         if not index_file.is_file():
             return HTMLResponse(
                 content=(
-                    "<html><body style='background:#0B1020;color:#E2E8F0;font-family:system-ui,sans-serif;padding:40px;line-height:1.6;'>"
+                    "<html><body style='background:#FAF9F5;color:#141413;font-family:system-ui,sans-serif;padding:40px;line-height:1.6;'>"
                     "<h2>TableZero Backend Online (Headless API Mode)</h2>"
                     "<p>Frontend bundle is detached (not found at <code>web/dist/index.html</code> or <code>TABLEZERO_WEB_DIST</code>).</p>"
                     "<ul>"
-                    "<li>Interactive API Docs: <a style='color:#38BDF8' href='/docs'>/docs</a></li>"
-                    "<li>OpenAPI Schema: <a style='color:#38BDF8' href='/openapi.json'>/openapi.json</a></li>"
-                    "<li>Health Check: <a style='color:#38BDF8' href='/health'>/health</a></li>"
-                    "<li>Local Bootstrap (<code>god_token</code>): <a style='color:#38BDF8' href='/api/v1/bootstrap'>/api/v1/bootstrap</a></li>"
-                    "<li>Registered Games: <a style='color:#38BDF8' href='/api/v1/games'>/api/v1/games</a></li>"
+                    "<li>Interactive API Docs: <a style='color:#C6613F' href='/docs'>/docs</a></li>"
+                    "<li>OpenAPI Schema: <a style='color:#C6613F' href='/openapi.json'>/openapi.json</a></li>"
+                    "<li>Health Check: <a style='color:#C6613F' href='/health'>/health</a></li>"
+                    "<li>Local Bootstrap (<code>god_token</code>): <a style='color:#C6613F' href='/api/v1/bootstrap'>/api/v1/bootstrap</a></li>"
+                    "<li>Registered Games: <a style='color:#C6613F' href='/api/v1/games'>/api/v1/games</a></li>"
                     "</ul>"
-                    "<p>Any external local dev server on <code>http://localhost:*</code> or <code>http://127.0.0.1:*</code> is allowed via CORS. "
+                    "<p>Other local pages may call the public API via CORS, but the god token is only handed to this server's own pages (and the Vite dev server on :5173). "
                     "Build your frontend into <code>web/dist/</code> (or set <code>TABLEZERO_WEB_DIST</code>) for single-port hosting.</p>"
                     "</body></html>"
                 ),
@@ -616,9 +617,10 @@ def _mount_spa_routes(app: FastAPI, cfg: Settings) -> None:
             )
         html_text = index_file.read_text(encoding="utf-8")
         client_host = request.client.host if request.client else None
-        if is_loopback_host(client_host) and is_valid_host_header(
-            request.headers.get("host"),
-            client_host=client_host,
+        if (
+            is_loopback_host(client_host)
+            and is_valid_host_header(request.headers.get("host"), client_host=client_host)
+            and is_token_handout_allowed(request, cfg)
         ):
             token_js = json.dumps(cfg.god_token)
             inject = f"<script>window.__TABLEZERO_GOD_TOKEN__={token_js};</script>"

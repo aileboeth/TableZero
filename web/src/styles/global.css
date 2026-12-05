@@ -27,6 +27,11 @@
   --accent: #d97757; /* clay */
   --accent-deep: #c6613f;
   --accent-soft: #f5e3da;
+  --accent-wash: #fbf3ee; /* selected row / chip background */
+  --warn-soft: #fdf6ec;
+  --warn-line: #e6c79c;
+  --danger-soft: #fbf1ee;
+  --danger-line: #ecd0c9;
   --ink: #141413;
   --on-ink: #faf9f5;
   --on-accent: #ffffff;
@@ -452,6 +457,13 @@ select {
 .select:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(217, 119, 87, 0.15);
+}
+.input:disabled,
+.textarea:disabled,
+.select:disabled {
+  background: var(--bg-1);
+  color: var(--tx-2);
+  cursor: not-allowed;
 }
 .textarea {
   resize: vertical;

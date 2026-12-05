@@ -12,10 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from server.adapters.api_hosted import KEY_NAME_RE, EPHEMERAL_KEY_PREFIX
 from server.adapters.tts_bridge import TtsBridge, TtsBrowserModeError, TtsConfig
 from server.api.deps import (
     AppContext,
     format_seat_prompt_bundle,
+    isolate_inline_key,
     require_god,
     resolve_request_base_url,
 )
@@ -147,6 +149,13 @@ async def store_api_key(
     raw_name = (body.key_name or body.key_ref or "default").strip()
     if raw_name.lower().startswith(("vault:", "mem:", "env:")):
         raw_name = raw_name.split(":", 1)[1].strip()
+    if raw_name.startswith(EPHEMERAL_KEY_PREFIX):
+        raise HTTPException(status_code=422, detail="以 _inline_ 开头的名称保留给临时粘贴的 Key，请换个名字。")
+    if not KEY_NAME_RE.match(raw_name) and not ctx.key_vault.has_key(raw_name):
+        raise HTTPException(
+            status_code=422,
+            detail="密钥名称只能用字母（含中文）、数字、点、下划线和连字符，不能有空格或 /，最多 64 个字符，如 yp-gpt。",
+        )
     try:
         masked = ctx.key_vault.set_key(
             raw_name,
@@ -206,13 +215,16 @@ async def discover_api_models(
     )
 
 
-@router.delete("/god/keys/{key_name}")
+@router.delete("/god/keys/{key_name:path}")
 async def delete_api_key(
     key_name: str,
     ctx: AppContext = Depends(require_god),
 ) -> dict[str, Any]:
     deleted = ctx.key_vault.delete_key(key_name)
-    return {"deleted": deleted, "key_name": key_name}
+    out: dict[str, Any] = {"deleted": deleted, "key_name": key_name}
+    if not deleted and ctx.key_vault.has_key(key_name):
+        out["reason"] = "这个 Key 来自 .env / .env.local 或系统环境变量，网页不会改你的配置文件，请手动删除那一行。"
+    return out
 
 
 # ------------------------------------------------------------------
@@ -511,14 +523,7 @@ async def god_handoff_seat(
 ) -> dict[str, Any]:
     actor = await ctx.match_manager.get_actor(match_id)
     base_url = resolve_request_base_url(request, ctx.settings)
-    cfg = dict(body.adapter_config)
-    inline_key = cfg.pop("inline_api_key", None) or cfg.pop("api_key", None)
-    if isinstance(inline_key, str) and inline_key.strip():
-        # Always isolate pasted inline keys into a per-seat ephemeral slot;
-        # NEVER overwrite a shared named KeyVault entry (e.g. `vault:ai-yp-mk`)!
-        ephemeral_name = f"_inline_{match_id}_{seat_id}_{secrets.token_hex(3)}"
-        ctx.key_vault.set_key(ephemeral_name, inline_key.strip(), persist_local=False)
-        cfg["api_key_ref"] = f"vault:{ephemeral_name}"
+    cfg = isolate_inline_key(ctx, body.adapter_config, f"{match_id}_{seat_id}")
 
     res = await actor.swap_seat_adapter(
         seat_id,
@@ -610,12 +615,20 @@ async def god_fork_match(
     request: Request,
     ctx: AppContext = Depends(require_god),
 ) -> dict[str, Any]:
+    overrides: dict[str, dict[str, Any]] | None = None
+    if body.seat_overrides:
+        overrides = {}
+        for sid, ov in body.seat_overrides.items():
+            ov2 = dict(ov or {})
+            if "adapter_config" in ov2:
+                ov2["adapter_config"] = isolate_inline_key(ctx, ov2.get("adapter_config"), f"fork_{sid}")
+            overrides[sid] = ov2
     actor, plain_tokens = await ctx.match_manager.fork_match(
         match_id,
         from_turn_seq=body.from_turn_seq,
         from_event_seq=body.from_event_seq,
         new_seed=body.seed,
-        seat_overrides=body.seat_overrides,
+        seat_overrides=overrides,
         title=body.title,
     )
     base_url = resolve_request_base_url(request, ctx.settings)
@@ -669,7 +682,7 @@ async def god_generic_command(
         return await actor.swap_seat_adapter(
             cmd.target_seat_id,
             new_adapter_type=AdapterType(cmd.params["adapter_type"]),
-            new_config=dict(cmd.params.get("adapter_config") or {}),
+            new_config=isolate_inline_key(ctx, cmd.params.get("adapter_config"), f"{match_id}_{cmd.target_seat_id}"),
             display_name=cmd.params.get("display_name"),
             model_label=cmd.params.get("model_label"),
             base_url=base_url,

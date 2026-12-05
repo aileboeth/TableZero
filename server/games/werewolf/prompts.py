@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 from server.games._shared.mindgames import render_mindgames_section
-from server.games.werewolf.roles import ROLE_REGISTRY, get_role_spec
+from server.games.werewolf.roles import FACTIONS_META, ROLE_REGISTRY, get_role_spec
 from server.games.werewolf.schema import PRESET_DEFINITIONS, is_sheriff_enabled
+
+_FACTION_LABELS = {f["id"]: f["label"] for f in FACTIONS_META}
 
 _WEREWOLF_MINDGAMES_TACTICS = (
     "   - **狼队反直觉配合**：善用**倒钩狼**（站边真预大力踩队友做高金刚好人身份）、**悍跳警徽流**（讲清符合好人视角的验人动机与双警徽流）、**垫飞假冲锋**与关键轮**弃子/自爆吞警徽**；夜间密谋明确分工，绝不互相撞车。\n"
@@ -111,7 +113,7 @@ def render_private_brief(state: dict[str, Any], seat_id: str) -> str:
 
     lines = [
         f"【绝密底牌 — 仅 {seat['name']}（{seat_id}）本人可见】",
-        f"- 你的真实底牌：{spec.display_name}（role={role_id}，所属阵营={spec.faction}）",
+        f"- 你的真实底牌：{spec.display_name}（{_FACTION_LABELS.get(spec.faction, spec.faction)}）",
         f"- 身份职责：{spec.brief_summary}",
         f"- 进阶博弈指南：{spec.tactical_tips}",
     ]

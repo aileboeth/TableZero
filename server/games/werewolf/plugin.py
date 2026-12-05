@@ -594,7 +594,7 @@ class WerewolfPlugin:
                 ActionSpec(
                     action_type="seer_check",
                     label="预言家查验",
-                    description="查验一名其他存活玩家的阵营（返回 werewolf 查杀 或 good 金水）。",
+                    description="查验一名其他存活玩家的阵营：狼人为「查杀」，好人为「金水」。",
                     params_schema={
                         "type": "object",
                         "required": ["target"],

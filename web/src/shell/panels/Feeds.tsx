@@ -545,7 +545,7 @@ function MatrixRow({ row, seats, map }: { row: SeatInfo; seats: SeatInfo[]; map?
 }
 
 /* ─────────────── live danmaku overlay ─────────────── */
-const LANES = 3;
+const LANES = 2;
 export function Danmaku({ thoughts, seats }: { thoughts: Thought[]; seats: SeatInfo[] }) {
   const [items, setItems] = useState<{ key: string; t: Thought; lane: number }[]>([]);
   const seen = useRef(new Set<string>());
@@ -578,13 +578,13 @@ export function Danmaku({ thoughts, seats }: { thoughts: Thought[]; seats: SeatI
   }, []);
   const seatMap = new Map(seats.map((s) => [s.seat_id, s]));
   return (
-    // top edge of the board (below the plugin's status strip); corners stay free for board overlays
+    // bottom band of the board: stages keep their own HUD (progress, banners, seat strips) at the top
     <div
       style={{
         position: "absolute",
         left: 0,
         right: 0,
-        top: 70,
+        bottom: 40,
         height: LANES * 36,
         overflow: "hidden",
         pointerEvents: "none",

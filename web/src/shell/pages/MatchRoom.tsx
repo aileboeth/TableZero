@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, godToken } from "../api/client";
 import { useManifest } from "../api/hooks";
 import { useMatchFeed } from "../api/matchFeed";
+import { humanizeDeep, seatNamesFrom } from "../api/seatText";
 import type { AdapterType, DomainEvent, MentalModel, Presence, SeatInfo, Thought, ViewProjection } from "../api/types";
 import { ADAPTERS, STATUS } from "../constants";
 import { CostStrip, Danmaku, ObservePane } from "../panels/Feeds";
@@ -162,7 +163,7 @@ export function MatchRoom({ matchId }: { matchId: string }) {
                 "GET",
                 `/api/v1/matches/${matchId}/god/views/${encodeURIComponent(viewer)}`,
               );
-        if (alive) setAltView(r.view);
+        if (alive) setAltView(humanizeDeep(r.view, seatNamesFrom(feed.match?.seats)));
       } catch (e) {
         if (alive) toast(errorText(e), "err");
       }
@@ -439,7 +440,7 @@ export function MatchRoom({ matchId }: { matchId: string }) {
             title={observeOpen ? "收起右侧记录栏，放大主舞台视野" : "展开右侧剧情、内心与怀疑记录栏"}
             style={{
               gap: 6,
-              background: observeOpen ? "var(--bg-1)" : "#ffffff",
+              background: observeOpen ? "var(--bg-1)" : "var(--surface)",
               borderColor: observeOpen ? "var(--line-2)" : "var(--line-2)",
             }}
           >
@@ -681,7 +682,7 @@ function ViewAudioMenu({
               width: 220,
               padding: 6,
               borderRadius: 12,
-              background: "#ffffff",
+              background: "var(--surface)",
               border: "1px solid var(--line-2)",
               boxShadow: "var(--shadow-2)",
               transformOrigin: "top right",
@@ -867,7 +868,7 @@ function HandoffDialog({ seat, matchId, onClose }: { seat: SeatInfo | null; matc
                   alignItems: "center",
                   gap: 4,
                   border: "1px solid var(--line)",
-                  background: "#ffffff",
+                  background: "var(--surface)",
                   borderRadius: 7,
                   height: 22,
                   padding: "0 7px",
@@ -1005,7 +1006,7 @@ function OutcomeCard({
             width: "min(480px, calc(100vw - 32px))",
             padding: 22,
             borderRadius: 16,
-            background: "#ffffff",
+            background: "var(--surface)",
             borderTop: "3px solid var(--accent)",
             boxShadow: "var(--shadow-2)",
           }}

@@ -174,6 +174,22 @@ function isLoopbackBaseUrl(raw: string): boolean {
   }
 }
 
+/** Mirrors the backend rule: a seat without an explicit key may only fall back to the default
+ * env key of the vendor whose host it targets (never a third-party relay). */
+const IMPLICIT_KEY_HOSTS = ["openai.com", "anthropic.com", "googleapis.com", "x.ai", "deepseek.com", "openrouter.ai"];
+function implicitKeyAllowed(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || isLoopbackBaseUrl(trimmed)) return true;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return IMPLICIT_KEY_HOSTS.some((s) => host === s || host.endsWith(`.${s}`));
+  } catch {
+    return false;
+  }
+}
+
+const cleanUrl = (raw: string | undefined | null) => (raw ?? "").trim().replace(/\/+$/, "");
+
 export interface ApiModelFieldsValue {
   provider: ApiProvider;
   model: string;
@@ -212,6 +228,13 @@ export function ApiModelFields({
   const [typingFilter, setTypingFilter] = useState(false);
   const [savedEps, setSavedEps] = useState<SavedEndpoint[]>(() => loadSavedEndpoints());
   const boxRef = useRef<HTMLDivElement>(null);
+
+  // A vault key bound to a URL decides where requests go (the backend enforces the same).
+  const boundEntry = value.key_ref ? vaultKeyEntries?.find((k) => k.key_ref === value.key_ref) : undefined;
+  const boundUrl = cleanUrl(boundEntry?.base_url);
+  useEffect(() => {
+    if (boundUrl && cleanUrl(value.base_url) !== boundUrl) onChange({ base_url: boundUrl });
+  }, [boundUrl, value.base_url, onChange]);
 
   const inlineTrim = value.inline_key.trim();
   const inlineFp = inlineTrim ? `inline:${inlineTrim.length}:${inlineTrim.slice(-4)}` : "";
@@ -410,12 +433,11 @@ export function ApiModelFields({
           onChange={(e) => {
             const nextRef = e.target.value;
             const entry = vaultKeyEntries?.find((k) => k.key_ref === nextRef);
-            const nextPatch: Partial<ApiModelFieldsValue> = { key_ref: nextRef };
+            // Always replace the URL: keeping the previous key's relay URL would send the
+            // newly chosen key (e.g. an official one) to that relay.
+            const nextPatch: Partial<ApiModelFieldsValue> = { key_ref: nextRef, base_url: cleanUrl(entry?.base_url) };
             if (nextRef) {
               nextPatch.inline_key = "";
-            }
-            if (entry?.base_url && entry.base_url.trim()) {
-              nextPatch.base_url = entry.base_url.trim();
             }
             if (entry?.provider && VALID_PROVIDERS.includes(entry.provider as ApiProvider)) {
               nextPatch.provider = entry.provider as ApiProvider;
@@ -461,19 +483,26 @@ export function ApiModelFields({
           autoComplete="off"
         />
       </div>
-      {value.base_url.trim() && !isLoopbackBaseUrl(value.base_url) && !value.key_ref && !value.inline_key.trim() && (
+      {!value.key_ref && !value.inline_key.trim() && !implicitKeyAllowed(value.base_url) && (
         <div style={{ fontSize: 11.5, color: "var(--warn)", lineHeight: 1.45 }}>
-          自定义接口地址未绑定密钥：开局将去读默认环境变量。建议在「密钥与模板」存好接口密钥后在上方下拉框绑定（选择密钥也会自动带出地址）。
+          这个接口地址没有绑定密钥，开局会被拒绝（不会把环境变量里的官方 Key 发给第三方）。请在上方选择密钥库里的密钥，或直接粘贴 Key。
         </div>
       )}
 
-      <div className="row" style={{ gap: 8 }}>
+      <div className="col" style={{ gap: 4 }}>
         <input
           className="input"
           placeholder="Base URL（可空，默认按服务商识别）"
-          value={value.base_url}
+          value={boundUrl || value.base_url}
+          disabled={Boolean(boundUrl)}
+          title={boundUrl ? "地址由所选密钥决定" : undefined}
           onChange={(e) => onChange({ base_url: e.target.value })}
         />
+        {boundUrl && (
+          <span className="muted" style={{ fontSize: 11.5 }}>
+            地址跟随密钥 <span className="mono">{value.key_ref}</span>；要换地址，请在「密钥与模板」里编辑这个密钥，所有用它的模板会一起更新。
+          </span>
+        )}
       </div>
 
       <div ref={boxRef} style={{ position: "relative" }}>
@@ -548,7 +577,7 @@ export function ApiModelFields({
                   maxHeight: 220,
                   padding: 6,
                   borderRadius: 12,
-                  background: "#ffffff",
+                  background: "var(--surface)",
                 }}
               >
                 {!currentModelInList && value.model.trim() && (
@@ -557,7 +586,7 @@ export function ApiModelFields({
                       padding: "5px 8px",
                       marginBottom: 4,
                       borderRadius: 8,
-                      background: "#fdf6ec",
+                      background: "var(--warn-soft)",
                       color: "var(--warn)",
                       fontSize: 11.5,
                       lineHeight: 1.45,
@@ -597,7 +626,7 @@ export function ApiModelFields({
                             borderRadius: 9,
                             border: 0,
                             cursor: "pointer",
-                            background: selected ? "#fbf3ee" : "transparent",
+                            background: selected ? "var(--accent-wash)" : "transparent",
                             color: "var(--tx-0)",
                             fontSize: 12.5,
                           }}

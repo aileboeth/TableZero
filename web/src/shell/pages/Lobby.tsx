@@ -89,7 +89,7 @@ export function Lobby({ hiddenGameId }: { hiddenGameId: string | null }) {
         </section>
 
         {(gErr || mErr) && (
-          <div className="panel" style={{ padding: 16, marginBottom: 24, background: "#f6e2dd", borderColor: "#ecd0c9" }}>
+          <div className="panel" style={{ padding: 16, marginBottom: 24, background: "var(--danger-soft)", borderColor: "var(--danger-line)" }}>
             <b>连不上后端</b>
             <div className="muted" style={{ marginTop: 4, fontSize: 13 }}>
               {gErr || mErr}。请先启动：<span className="kbd">.\scripts\start.ps1 -NoBrowser</span>
@@ -180,10 +180,23 @@ function GameCard({ g, hidden }: { g: GameManifest; hidden: boolean }) {
             style={{ borderRadius: 20, cursor: "pointer", height: "100%", overflow: "hidden", position: "relative", background: "var(--bg-1)", border: "none" }}
             transition={spring.page}
           >
-            <div style={{ position: "absolute", left: "50%", top: 10, transform: "translateX(-50%)", opacity: 0.95, pointerEvents: "none", zIndex: 0, maskImage: "linear-gradient(180deg,#000 40%,transparent 72%)", WebkitMaskImage: "linear-gradient(180deg,#000 40%,transparent 72%)" }}>
-              {Emblem ? <Emblem size={300} /> : <Monogram text={g.name} />}
+            {/* art band: its own space above the text, faded out at the bottom edge */}
+            <div
+              style={{
+                height: 150,
+                display: "flex",
+                justifyContent: "center",
+                alignItems: "flex-start",
+                paddingTop: 14,
+                overflow: "hidden",
+                pointerEvents: "none",
+                maskImage: "linear-gradient(180deg,#000 62%,transparent 100%)",
+                WebkitMaskImage: "linear-gradient(180deg,#000 62%,transparent 100%)",
+              }}
+            >
+              {Emblem ? <Emblem size={210} /> : <Monogram text={g.name} />}
             </div>
-            <div className="col" style={{ padding: 24, gap: 10, position: "relative", zIndex: 2, height: "100%", justifyContent: "flex-end", minHeight: 300, animation: "tz-fadein 0.35s 0.22s both" }}>
+            <div className="col" style={{ padding: "6px 24px 24px", gap: 10, position: "relative", zIndex: 2, animation: "tz-fadein 0.35s 0.22s both" }}>
               <div className="muted" style={{ fontSize: 12.5 }}>
                 {g.tags.slice(0, 4).join(" · ")}
               </div>
@@ -227,7 +240,7 @@ function GameCard({ g, hidden }: { g: GameManifest; hidden: boolean }) {
 
 function Monogram({ text }: { text: string }) {
   return (
-    <div style={{ width: 220, height: 220, borderRadius: "50%", display: "grid", placeItems: "center", fontSize: 120, fontFamily: "var(--serif)", color: "rgba(20,20,19,0.06)" }}>
+    <div style={{ width: 136, height: 136, borderRadius: "50%", display: "grid", placeItems: "center", fontSize: 88, fontFamily: "var(--serif)", color: "rgba(20,20,19,0.08)" }}>
       {text.charAt(0)}
     </div>
   );

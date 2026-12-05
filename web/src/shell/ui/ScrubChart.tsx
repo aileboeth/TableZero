@@ -165,7 +165,7 @@ export function ScrubChart({
                 key={s.id}
                 cx={cx}
                 r={isF ? 5 : 3}
-                fill={isF ? s.color : "#ffffff"}
+                fill={isF ? s.color : "var(--surface)"}
                 stroke={s.color}
                 strokeWidth={2}
                 initial={false}

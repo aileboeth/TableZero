@@ -90,16 +90,17 @@ export function ShipOutline({ view, dimRooms, roomFill }: { view?: ViewProjectio
           <stop offset="0" stopColor="#ebe8dd" />
           <stop offset="1" stopColor="#e6e2d5" />
         </linearGradient>
-        <radialGradient id="engine" cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0" stopColor="rgba(217,119,87,0.45)" />
-          <stop offset="1" stopColor="rgba(217,119,87,0)" />
-        </radialGradient>
         <filter id="roomShadow" x="-20%" y="-20%" width="140%" height="150%">
           <feDropShadow dx="0" dy="2" stdDeviation="3" floodColor="#141413" floodOpacity="0.06" />
         </filter>
       </defs>
-      <ellipse cx="34" cy="230" rx="38" ry="22" fill="url(#engine)" />
-      <ellipse cx="34" cy="390" rx="38" ry="22" fill="url(#engine)" />
+      {/* flat hairline thrusters (no glow) */}
+      {[230, 390].map((cy) => (
+        <g key={cy}>
+          <rect x="14" y={cy - 13} width="34" height="26" rx="7" fill="#f0eee6" stroke="#d2cec1" strokeWidth="1.2" />
+          <line x1="2" y1={cy} x2="12" y2={cy} stroke="#d97757" strokeWidth="2" strokeLinecap="round" opacity="0.7" />
+        </g>
+      ))}
       <path d={HULL} fill="url(#hullG)" stroke="#d2cec1" strokeWidth="1.5" />
       {topo.corridors.map(([a, b]) => (
         <g key={`${a}-${b}`}>

@@ -79,7 +79,7 @@ export function LiveDraft({
         padding: compact ? "7px 10px" : "9px 12px",
         border: accent ? `1px solid ${accent}44` : `1px dashed ${color}88`,
         borderLeft: accent ? `3px solid ${accent}` : undefined,
-        background: accent ? "#ffffff" : "var(--surface-2)",
+        background: accent ? "var(--surface)" : "var(--surface-2)",
       }}
     >
       <div className="row" style={{ gap: 8, fontSize: 11.5, marginBottom: 5 }}>
@@ -163,7 +163,7 @@ export function LiveDraft({
             bottom: 8,
             border: "1px solid var(--line)",
             borderRadius: 999,
-            background: "#ffffff",
+            background: "var(--surface)",
             color: "var(--accent-deep)",
             fontSize: 11,
             padding: "2px 9px",

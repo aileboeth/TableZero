@@ -254,7 +254,7 @@ export function SeatRoom({ matchId, seatId, token: urlToken }: { matchId: string
             {feed.isMyTurn && match.status === "running" ? (
               <motion.div key={`turn-${feed.turnToken}`} initial={{ opacity: 0, y: 20, scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -10, scale: 0.98 }} transition={spring.bouncy} style={{ maxHeight: "68%", display: "flex", minHeight: 0 }}>
                 <ConicFrame radius={24} style={{ width: "100%", display: "flex" }}>
-                  <div className="panel scroll" style={{ padding: 20, borderRadius: 18, width: "100%", background: "#ffffff", border: "none" }}>
+                  <div className="panel scroll" style={{ padding: 20, borderRadius: 18, width: "100%", background: "var(--surface)", border: "none" }}>
                     <div className="row between" style={{ marginBottom: 12 }}>
                       <b style={{ fontSize: 16 }}>轮到你了</b>
                       <span className="pill live">
@@ -287,7 +287,7 @@ export function SeatRoom({ matchId, seatId, token: urlToken }: { matchId: string
                       const done = feed.submitted.includes(sid);
                       return s ? (
                         <motion.span key={sid} animate={{ opacity: done ? 1 : 0.45, scale: done ? 1 : 0.94 }} transition={spring.bouncy} title={`${s.display_name}${done ? " 已提交" : " 思考中"}`}>
-                          <Avatar name={s.display_name} color={s.avatar_color} size="sm" ring={done ? "#4ade80" : undefined} />
+                          <Avatar name={s.display_name} color={s.avatar_color} size="sm" ring={done ? "var(--live)" : undefined} />
                         </motion.span>
                       ) : null;
                     })}

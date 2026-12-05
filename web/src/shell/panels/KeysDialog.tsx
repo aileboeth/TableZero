@@ -112,6 +112,9 @@ function KeyIcon() {
   );
 }
 
+/** Same rule as the backend: letters (incl. Chinese), digits, `.`, `_`, `-`; max 64. */
+const KEY_NAME_RE = /^[\p{L}\p{N}_.-]{1,64}$/u;
+
 function normalizeUrlForMatch(raw: string | undefined | null): string {
   return (raw ?? "").trim().replace(/\/+$/, "").toLowerCase();
 }
@@ -332,6 +335,10 @@ export function KeysDialog({
     const finalName = (editingKeyName ?? keyName).trim() || "default";
     if (!editingKeyName && !keySecret.trim()) {
       toast("新增密钥必须填写 API Key", "err");
+      return;
+    }
+    if (!editingKeyName && !KEY_NAME_RE.test(finalName)) {
+      toast("名称只能用字母（含中文）、数字、点、下划线和连字符，不能有空格或 /", "err");
       return;
     }
     setSavingKey(true);
@@ -656,42 +663,54 @@ export function KeysDialog({
                       >
                         {testingKeyRef === k.key_ref ? "测试中…" : "测连通"}
                       </Btn>
-                      {k.source !== "env" && (
-                        <Btn
-                          size="xs"
-                          onClick={() => {
-                            setEditingKeyName(k.name);
-                            setKeyName(k.name);
-                            setKeyProvider((k.provider || "openai_compatible") as ApiProviderKind);
-                            setKeyBaseUrl(k.base_url || "");
-                            setKeySecret("");
-                          }}
-                        >
-                          编辑
-                        </Btn>
-                      )}
                       <Btn
                         size="xs"
-                        variant="danger"
-                        onClick={async () => {
-                          if (!armed) {
-                            setConfirmDelKey(k.key_ref);
-                            return;
-                          }
-                          setConfirmDelKey(null);
-                          try {
-                            await api.god("DELETE", `/api/v1/god/keys/${encodeURIComponent(k.name)}`);
-                            if (editingKeyName === k.name) resetKeyForm();
-                            await refreshKeys();
-                            notifyVaultKeysChanged();
-                            toast(`已删除 ${k.key_ref}`);
-                          } catch (e) {
-                            toast(errorText(e), "err");
-                          }
+                        onClick={() => {
+                          setEditingKeyName(k.name);
+                          setKeyName(k.name);
+                          setKeyProvider((k.provider || "openai_compatible") as ApiProviderKind);
+                          setKeyBaseUrl(k.base_url || "");
+                          setKeySecret("");
                         }}
                       >
-                        {armed ? "确认删?" : "删除"}
+                        编辑
                       </Btn>
+                      {k.source === "env" || k.source === "env_file" ? (
+                        <span
+                          className="muted"
+                          style={{ fontSize: 11 }}
+                          title="网页不会改你的 .env 文件或系统环境变量；要删除请手动去掉那一行"
+                        >
+                          在 .env 里删
+                        </span>
+                      ) : (
+                        <Btn
+                          size="xs"
+                          variant="danger"
+                          onClick={async () => {
+                            if (!armed) {
+                              setConfirmDelKey(k.key_ref);
+                              return;
+                            }
+                            setConfirmDelKey(null);
+                            try {
+                              const r = await api.god<{ deleted: boolean; reason?: string }>(
+                                "DELETE",
+                                `/api/v1/god/keys/${encodeURIComponent(k.name)}`,
+                              );
+                              if (editingKeyName === k.name) resetKeyForm();
+                              await refreshKeys();
+                              notifyVaultKeysChanged();
+                              if (r.deleted) toast(`已删除 ${k.key_ref}`);
+                              else toast(r.reason || `${k.key_ref} 没有删掉`, "err");
+                            } catch (e) {
+                              toast(errorText(e), "err");
+                            }
+                          }}
+                        >
+                          {armed ? "确认删?" : "删除"}
+                        </Btn>
+                      )}
                     </div>
                     <div className="row between wrap" style={{ gap: 8, fontSize: 12 }}>
                       <span className="mono muted ellipsis" style={{ maxWidth: 480 }} title={k.base_url || "官方默认地址"}>
@@ -752,6 +771,9 @@ export function KeysDialog({
                   onChange={(e) => setKeyName(e.target.value)}
                   placeholder="如 yp-gpt / yp-grok / bailian"
                 />
+                {!editingKeyName && keyName.trim() && !KEY_NAME_RE.test(keyName.trim()) && (
+                  <span style={{ fontSize: 11, color: "var(--danger)" }}>只能用字母（含中文）、数字、. _ -，不能有空格或 /</span>
+                )}
                 {!editingKeyName && keyName.trim() && keys.some((k) => k.name.toLowerCase() === keyName.trim().toLowerCase()) && (
                   <span style={{ fontSize: 11, color: "var(--warn)" }}>
                     已存在同名密钥，存入将覆盖它（不同 Key 请换个名字）
@@ -834,7 +856,7 @@ export function KeysDialog({
                   cursor: "pointer",
                   fontSize: 12,
                   border: `1px solid ${brandFilter === "all" ? "var(--accent)" : "var(--line)"}`,
-                  background: brandFilter === "all" ? "#fbf3ee" : "var(--surface)",
+                  background: brandFilter === "all" ? "var(--accent-wash)" : "var(--surface)",
                   color: "var(--tx-0)",
                   fontWeight: brandFilter === "all" ? 600 : 450,
                 }}
@@ -1014,7 +1036,8 @@ export function KeysDialog({
               const armed = confirmDelPreset === mp.id;
               const missingKey = t.adapter_type === "api_hosted" && Boolean(t.base_url?.trim()) && !t.api_key_ref?.trim();
               const boundVault = t.api_key_ref ? keys.find((k) => k.key_ref === t.api_key_ref) : null;
-              const effUrl = t.base_url || boundVault?.base_url || "";
+              // The bound key's URL is what the backend actually uses
+              const effUrl = boundVault?.base_url || t.base_url || "";
               return (
                 <div
                   key={mp.id}
@@ -1114,7 +1137,7 @@ export function KeysDialog({
                     {lp.seats.length} 座
                   </span>
                   {unboundCount > 0 && (
-                    <span className="pill" style={{ fontSize: 11, color: "var(--warn)", borderColor: "#e6c79c", background: "#fdf6ec" }}>
+                    <span className="pill" style={{ fontSize: 11, color: "var(--warn)", borderColor: "var(--warn-line)", background: "var(--warn-soft)" }}>
                       {unboundCount} 席未绑密钥
                     </span>
                   )}

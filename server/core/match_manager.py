@@ -36,15 +36,16 @@ from server.storage.sqlite_store import SqliteStore, serialize_rng_state
 
 logger = logging.getLogger(__name__)
 
+# Muted earthy seat colours, same as the web shell's PALETTE (ivory editorial style)
 DEFAULT_AVATAR_COLORS = [
-    "#F43F5E",  # Coral Red
-    "#22D3EE",  # Neon Cyan
-    "#10B981",  # Emerald
-    "#F59E0B",  # Amber Gold
-    "#A855F7",  # Vivid Purple
-    "#EC4899",  # Pink
-    "#3B82F6",  # Electric Blue
-    "#84CC16",  # Lime
+    "#D97757",  # clay
+    "#6A9BCC",  # sky
+    "#788C5D",  # olive
+    "#C9A04E",  # ochre
+    "#8E7CC3",  # heather
+    "#C46A7E",  # rose
+    "#5F7182",  # slate
+    "#4E9A8C",  # teal
 ]
 
 

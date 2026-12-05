@@ -67,9 +67,20 @@
     grid-template-columns: 232px minmax(0, 1fr);
   }
 }
+/* setup hero: description leaves room for the game art on its right */
+.setup-hero-desc {
+  max-width: min(720px, calc(100% - 330px));
+}
+
 @media (max-width: 1060px) {
   body {
     overflow: auto;
+  }
+  .setup-hero-art {
+    display: none !important;
+  }
+  .setup-hero-desc {
+    max-width: 720px;
   }
   .room-grid,
   .room-grid.observe-compact,
