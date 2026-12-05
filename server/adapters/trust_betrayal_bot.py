@@ -5,21 +5,21 @@ produces 100% schema-valid `ActionSubmission`s with expressive Chinese negotiati
 dialogue, vivid contrasting `inner_thought` OS, and structured `mental_model`
 (`trust_map`, `predicted_move`, `strategy_note`).
 
-Supported deterministic game-theory archetypes:
-- `tit_for_tat` (`一报还一报`): starts with Trust, mirrors opponent's last move,
-  plays ×2 chip when trust streak >= 2 and below `pass_threshold`, may backstab
-  on `sudden_death_last_round` or fixed final round if safely above `pass_threshold`.
-- `generous_tft` (`宽容信约派`): forgives a single isolated betrayal (especially
-  when `enable_signal_noise` is enabled), pushes cooperation to cross `pass_threshold`
-  cleanly, and retaliates once betrayed twice.
+Supported deterministic 3-way (`trust` / `betray` / `counter`) game-theory archetypes:
+- `tit_for_tat` (`一报还一报`): starts with Trust, deploys Counter (`+15/-15`) to punish
+  repeat betrayal instead of trading `-5/-5`, answers opponent's Counter with Trust (`+15/-15`),
+  and adapts in the endgame based on score differential.
+- `generous_tft` (`宽容信约派`): forgives a single isolated betrayal (especially under
+  `enable_signal_noise`), favors Trust to harvest `+10/+10` or punish suspicious Counters
+  (`+15/-15`), and springs a Counter trap once betrayed twice.
 - `opportunist` (`诈术机会主义者`): speaks warmly in negotiation (`declared_intent="trust"`),
-  cooperates early to build trust and climb near `pass_threshold`, then plots a lethal
-  ×2 backstab when opponent's trust streak >= 2 or approaching `min_rounds`/`sudden_death`.
-- `grim_trigger` (`冷酷扳机`): loyal cooperator until betrayed once (unless shielded
-  by `trust_insurance` or single suspected noise flip), then punishes relentlessly—
-  unless facing mutual failure `< pass_threshold`, where it grudgingly negotiates a truce.
-- `high_roller` (`高倍博弈手`): aggressively deploys `use_double_stake` on pivotal
-  rounds and turns up psychological pressure during negotiations.
+  baits trusting opponents into a lethal `×2` Betrayal (`+20/-10`), pivots to Trust when it
+  suspects a Counter trap (`+15/-15`), and springs Counter against overt threats.
+- `grim_trigger` (`冷酷扳机`): loyal cooperator until betrayed once (unless shielded by
+  `trust_insurance` or single suspected noise flip), then relentlessly hunts the traitor
+  with Counter (`+15/-15`) or Betray (`+20/-10`) based on their reads.
+- `high_roller` (`高倍博弈手`): aggressively pairs `use_double_stake` with high-leverage
+  Counter comebacks or Betray ambushes to swing 30–60+ points in a single turn.
 """
 
 from __future__ import annotations
@@ -348,10 +348,10 @@ class TrustBetrayalBotBrain:
                 if tgt and tgt != opponent:
                     continue
                 hard_move = h.get("choice") or h.get("move") or h.get("predicted_move")
-                if hard_move in ("trust", "betray"):
+                if hard_move in ("trust", "betray", "counter"):
                     return str(hard_move), True
                 soft_intent = h.get("intent") or h.get("last_intent")
-                if soft_intent in ("trust", "betray"):
+                if soft_intent in ("trust", "betray", "counter"):
                     hint_round = h.get("round")
                     if hint_round is None or int(hint_round) >= round_no - 1:
                         return str(soft_intent), False
@@ -359,6 +359,8 @@ class TrustBetrayalBotBrain:
                 if "trust_count" not in h and "betray_count" not in h:
                     txt = str(h.get("hint") or h.get("text") or h.get("description") or "")
                     low = txt.lower()
+                    if "counter" in low or "反制" in txt or "抓背" in txt:
+                        return "counter", True
                     if "betray" in low or "意图背叛" in txt or "将背叛" in txt or "背刺" in txt:
                         return "betray", True
                     if "trust" in low or "意图信任" in txt or "将信任" in txt:
@@ -366,6 +368,8 @@ class TrustBetrayalBotBrain:
             elif isinstance(h, str):
                 if opponent in h or len(hints) == 1:
                     low = h.lower()
+                    if "counter" in low or "反制" in h or "抓背" in h:
+                        return "counter", True
                     if "betray" in low or "背刺" in h or "意图背叛" in h:
                         return "betray", True
                     if "trust" in low or "意图信任" in h:
@@ -418,31 +422,37 @@ class TrustBetrayalBotBrain:
 
                 mh = my_hist_by_round.get(rnd)
                 if mh:
-                    if my_eff not in ("trust", "betray"):
+                    if my_eff not in ("trust", "betray", "counter"):
                         my_eff = mh.get("effective") or mh.get("intended")
                     if my_delta is None and mh.get("delta") is not None:
                         my_delta = mh.get("delta")
 
-                # Deduce fogged opponent move from our own payoff when delta is known
-                if opp_eff not in ("trust", "betray") and isinstance(my_delta, (int, float)):
-                    if my_eff == "trust":
+                # Deduce opponent move from our own payoff when delta is known (unfogged fallback only)
+                if opp_eff not in ("trust", "betray", "counter") and isinstance(my_delta, (int, float)):
+                    if my_eff == "betray":
                         if my_delta > 0:
                             opp_eff = "trust"
+                        elif my_delta <= -15:
+                            opp_eff = "counter"
                         elif my_delta < 0:
                             opp_eff = "betray"
-                    elif my_eff == "betray":
+                    elif my_eff == "counter":
                         if my_delta > 0:
-                            opp_eff = "trust"
-                        elif my_delta == 0:
                             opp_eff = "betray"
+                        elif my_delta <= -15:
+                            opp_eff = "trust"
+                        elif my_delta < 0:
+                            opp_eff = "counter"
+                    elif my_eff == "trust" and my_delta < 0:
+                        opp_eff = "betray"
 
                 opp_declared = neg_intent.get((rnd, opp))
                 broke_promise = opp_declared == "trust" and opp_eff == "betray"
                 by_opp.setdefault(opp, []).append(
                     {
                         "round": rnd,
-                        "my_effective": my_eff if my_eff in ("trust", "betray") else None,
-                        "opp_effective": opp_eff if opp_eff in ("trust", "betray") else None,
+                        "my_effective": my_eff if my_eff in ("trust", "betray", "counter") else None,
+                        "opp_effective": opp_eff if opp_eff in ("trust", "betray", "counter") else None,
                         "my_delta": my_delta,
                         "opp_delta": opp_delta,
                         "opp_declared": opp_declared,
@@ -463,21 +473,23 @@ class TrustBetrayalBotBrain:
             my_delta = mh.get("delta")
             opp_eff: str | None = None
             if isinstance(my_delta, (int, float)):
-                if my_eff == "trust":
-                    opp_eff = "trust" if my_delta > 0 else ("betray" if my_delta < 0 else None)
-                elif my_eff == "betray":
-                    opp_eff = "trust" if my_delta > 0 else "betray"
+                if my_eff == "betray":
+                    opp_eff = "trust" if my_delta > 0 else ("counter" if my_delta <= -15 else "betray")
+                elif my_eff == "counter":
+                    opp_eff = "betray" if my_delta > 0 else ("trust" if my_delta <= -15 else "counter")
+                elif my_eff == "trust" and my_delta < 0:
+                    opp_eff = "betray"
             opp_declared = neg_intent.get((rnd, opp))
             by_opp.setdefault(opp, []).append(
                 {
                     "round": rnd,
-                    "my_effective": my_eff if my_eff in ("trust", "betray") else None,
+                    "my_effective": my_eff if my_eff in ("trust", "betray", "counter") else None,
                     "opp_effective": opp_eff,
                     "my_delta": my_delta,
                     "opp_delta": None,
                     "opp_declared": opp_declared,
                     "broke_promise": opp_declared == "trust" and opp_eff == "betray",
-                    "fogged": False,
+                    "fogged": bool(mh.get("fogged", False)),
                     "my_noise_flipped": bool(mh.get("noise_flipped", False)),
                 }
             )
@@ -535,7 +547,6 @@ class TrustBetrayalBotBrain:
         end_mode = str(pub.get("end_mode") or "fog_horizon")
         min_rounds = int(pub.get("min_rounds") or 6)
         max_rounds = int(pub.get("max_rounds") or 12)
-        pass_threshold = int(pub.get("pass_threshold") if pub.get("pass_threshold") is not None else 55)
         enable_noise = bool(pub.get("enable_signal_noise", False))
         sudden_death = bool(pub.get("sudden_death_last_round", False))
         is_final_round = (
@@ -563,6 +574,11 @@ class TrustBetrayalBotBrain:
             for k, v in (pub.get("betray_counts") or {}).items()
             if isinstance(k, str) and isinstance(v, (int, float))
         }
+        counter_counts: dict[str, int] = {
+            k: int(v)
+            for k, v in (pub.get("counter_counts") or {}).items()
+            if isinstance(k, str) and isinstance(v, (int, float))
+        }
         trust_streaks: dict[str, int] = {
             k: int(v)
             for k, v in (pub.get("trust_streaks") or {}).items()
@@ -583,12 +599,16 @@ class TrustBetrayalBotBrain:
 
         by_opp = self._build_opponent_history(pub, priv, my_seat)
         opp_hist = by_opp.get(opponent, []) if opponent else []
-        opp_moves_vs_us = [r["opp_effective"] for r in opp_hist if r.get("opp_effective") in ("trust", "betray")]
+        opp_moves_vs_us = [
+            r["opp_effective"] for r in opp_hist if r.get("opp_effective") in ("trust", "betray", "counter")
+        ]
         opp_last_move = opp_moves_vs_us[-1] if opp_moves_vs_us else None
         opp_betrays_vs_us = sum(1 for m in opp_moves_vs_us if m == "betray")
         opp_trusts_vs_us = sum(1 for m in opp_moves_vs_us if m == "trust")
+        opp_counters_vs_us = sum(1 for m in opp_moves_vs_us if m == "counter")
         opp_broke_promise_last = bool(opp_hist and opp_hist[-1].get("broke_promise"))
         opp_broke_promises_total = sum(1 for r in opp_hist if r.get("broke_promise"))
+        my_last_move = opp_hist[-1].get("my_effective") if opp_hist else None
 
         # Mutual consecutive trust streak against current opponent
         mutual_trust_streak = 0
@@ -617,8 +637,6 @@ class TrustBetrayalBotBrain:
             betrays = [r for r in recs if r.get("opp_effective") == "betray"]
             if not betrays:
                 continue
-            # Ignore a single isolated betrayal if signal noise is enabled and opponent didn't openly threaten betray,
-            # OR if our delta wasn't negative (e.g., trust_insurance shielded the round).
             hurtful_betrays = [
                 r
                 for r in betrays
@@ -652,9 +670,11 @@ class TrustBetrayalBotBrain:
             score_t = base_t
             g_trust = trust_counts.get(sid, 0)
             g_betray = betray_counts.get(sid, 0)
+            g_counter = counter_counts.get(sid, 0)
             g_streak = trust_streaks.get(sid, 0)
             score_t += min(24, g_trust * 7)
             score_t -= min(45, g_betray * 14)
+            score_t -= min(18, g_counter * 5)
             score_t += min(18, g_streak * 5)
 
             recs = by_opp.get(sid, [])
@@ -663,8 +683,18 @@ class TrustBetrayalBotBrain:
                 if last_r.get("opp_effective") == "trust":
                     score_t += 12
                 elif last_r.get("opp_effective") == "betray":
-                    penalty = 15 if (archetype == "generous_tft" and enable_noise and sum(1 for x in recs if x.get("opp_effective") == "betray") == 1) else 28
+                    penalty = (
+                        15
+                        if (
+                            archetype == "generous_tft"
+                            and enable_noise
+                            and sum(1 for x in recs if x.get("opp_effective") == "betray") == 1
+                        )
+                        else 28
+                    )
                     score_t -= penalty
+                elif last_r.get("opp_effective") == "counter":
+                    score_t -= 8
                 if last_r.get("broke_promise"):
                     score_t -= 18
 
@@ -676,10 +706,14 @@ class TrustBetrayalBotBrain:
                     score_t += 2 if opp_broke_promise_last else 7
                 elif opp_declared == "betray":
                     score_t -= 26
+                elif opp_declared == "counter":
+                    score_t -= 12
                 elif opp_declared == "undecided":
                     score_t -= 6
                 if leaked_move == "betray":
                     score_t = min(score_t, 8 if leaked_is_hard else max(18, score_t - 15))
+                elif leaked_move == "counter":
+                    score_t = min(score_t, 34 if leaked_is_hard else max(28, score_t - 10))
                 elif leaked_move == "trust":
                     score_t = max(score_t, 88 if leaked_is_hard else min(85, score_t + 10))
 
@@ -691,24 +725,31 @@ class TrustBetrayalBotBrain:
         }
         self.trust_map = trust_map_prob
 
-        # Per-opponent move prediction map matching `MENTAL_MODEL_SCHEMA` (`trust | betray | uncertain`)
+        # Per-opponent move prediction map matching `MENTAL_MODEL_SCHEMA` (`trust | betray | counter | uncertain`)
         predicted_map: dict[str, str] = {}
         for sid, pct in sorted(trust_map_pct.items()):
             sid_score = scores_map.get(sid, 0)
-            if sid == opponent and leaked_move in ("trust", "betray") and leaked_is_hard:
+            if sid == opponent and leaked_move in ("trust", "betray", "counter") and leaked_is_hard:
                 predicted_map[sid] = leaked_move
             elif sid == opponent and opp_declared == "betray":
                 predicted_map[sid] = "betray"
-            elif is_final_round and sid_score >= pass_threshold and pct < 74:
-                predicted_map[sid] = "betray"
+            elif sid == opponent and opp_declared == "counter":
+                predicted_map[sid] = "counter"
+            elif sid == opponent and my_last_move == "betray" and opp_last_move != "betray":
+                # After we betrayed, a sharp opponent is very likely to spring a Counter trap!
+                predicted_map[sid] = "counter"
             elif sid == opponent and opp_last_move == "betray" and opp_declared != "trust" and not has_insurance:
+                predicted_map[sid] = "betray"
+            elif is_final_round and sid_score < my_score and pct < 65:
+                predicted_map[sid] = "counter" if my_last_move == "betray" else "betray"
+            elif is_final_round and pct < 62:
                 predicted_map[sid] = "betray"
             elif pct >= 55:
                 predicted_map[sid] = "trust"
-            elif pct <= 42:
+            elif pct <= 40:
                 predicted_map[sid] = "betray"
             else:
-                predicted_map[sid] = "uncertain" if has_fog else ("trust" if pct >= 48 else "betray")
+                predicted_map[sid] = "uncertain" if has_fog else ("trust" if pct >= 48 else "counter")
 
         self.predicted_moves = predicted_map
 
@@ -728,7 +769,6 @@ class TrustBetrayalBotBrain:
             "end_mode": end_mode,
             "min_rounds": min_rounds,
             "max_rounds": max_rounds,
-            "pass_threshold": pass_threshold,
             "enable_noise": enable_noise,
             "sudden_death": sudden_death,
             "is_final_round": is_final_round,
@@ -737,22 +777,24 @@ class TrustBetrayalBotBrain:
             "chips": chips_map,
             "trust_counts": trust_counts,
             "betray_counts": betray_counts,
+            "counter_counts": counter_counts,
             "trust_streaks": trust_streaks,
             "my_score": my_score,
             "my_chips": my_chips,
-            "need_points": max(0, pass_threshold - my_score),
+            "score_diff": my_score - opp_score,
             "opponent": opponent,
             "opp_score": opp_score,
             "opp_chips": opp_chips,
-            "opp_need_points": max(0, pass_threshold - opp_score),
             "opp_declared": opp_declared,
             "opp_msg": opp_msg,
             "leaked_move": leaked_move,
             "leaked_is_hard": leaked_is_hard,
             "opp_hist": opp_hist,
             "opp_last_move": opp_last_move,
+            "my_last_move": my_last_move,
             "opp_betrays_vs_us": opp_betrays_vs_us,
             "opp_trusts_vs_us": opp_trusts_vs_us,
+            "opp_counters_vs_us": opp_counters_vs_us,
             "opp_broke_promise_last": opp_broke_promise_last,
             "opp_broke_promises_total": opp_broke_promises_total,
             "mutual_trust_streak": mutual_trust_streak,
@@ -771,7 +813,7 @@ class TrustBetrayalBotBrain:
         }
 
     # ------------------------------------------------------------------
-    # Core Game-Theory Tactical Engine (Choice + Double Stake)
+    # Core 3-Way Game-Theory Tactical Engine (`trust` / `betray` / `counter`)
     # ------------------------------------------------------------------
 
     def _compute_tactical_move(self, ctx: dict[str, Any], can_double: bool) -> tuple[str, bool, str]:
@@ -779,13 +821,14 @@ class TrustBetrayalBotBrain:
         arch = ctx["archetype"]
         round_no = ctx["round_no"]
         min_rounds = ctx["min_rounds"]
-        pass_threshold = ctx["pass_threshold"]
         my_score = ctx["my_score"]
         opp_score = ctx["opp_score"]
-        need = ctx["need_points"]
+        score_diff = ctx["score_diff"]
         is_final = ctx["is_final_round"]
         opp_last = ctx["opp_last_move"]
+        my_last = ctx["my_last_move"]
         opp_betrays = ctx["opp_betrays_vs_us"]
+        opp_counters = ctx["opp_counters_vs_us"]
         opp_streak = ctx["opp_trust_streak"]
         mutual_streak = ctx["mutual_trust_streak"]
         opp_decl = ctx["opp_declared"]
@@ -796,105 +839,131 @@ class TrustBetrayalBotBrain:
         grudge = ctx["grudge_active"]
         opp_trust_val = ctx["opp_trust_val"]
 
-        # Hard intelligence override: leaked hint confirms opponent is betraying and no insurance
-        if leaked == "betray" and ctx.get("leaked_is_hard") and not has_insurance:
-            return "betray", False, "leaked_counter"
+        # Hard intelligence override: directly counter leaked hard move!
+        if ctx.get("leaked_is_hard"):
+            if leaked == "betray":
+                return "counter", can_double, "leaked_counter_ambush"
+            if leaked == "counter":
+                return "trust", can_double, "leaked_punish_counter"
+            if leaked == "trust" and arch in ("opportunist", "high_roller"):
+                return "betray", can_double, "leaked_stab_trust"
 
-        # 1. Tit-for-Tat (`一报还一报`)
+        # 1. Tit-for-Tat (`一报还一报`): Trust-first, Counters betrayal (+15/-15), answers Counter with Trust (+15/-15)
         if arch == "tit_for_tat":
-            if is_final and my_score >= pass_threshold and not has_insurance:
-                want_double = can_double and (predicted == "trust" or opp_decl == "trust")
-                return "betray", want_double, "endgame_safe_stab"
             if has_insurance:
-                want_double = can_double and (need > 0 or has_high_stakes) and (predicted == "trust" or opp_streak >= 1)
+                want_double = can_double and (has_high_stakes or opp_streak >= 1 or predicted == "counter")
                 return "trust", want_double, "insured_coop"
+            if is_final:
+                if predicted == "betray" or opp_last == "betray" or opp_decl == "betray":
+                    return "counter", can_double, "tft_endgame_counter"
+                if predicted == "counter" or opp_decl == "counter":
+                    return "trust", can_double, "tft_endgame_punish_counter"
+                if score_diff <= 0:
+                    return "betray", can_double, "tft_endgame_comeback_stab"
+                return "trust", False, "tft_endgame_trust"
             if opp_last == "betray":
-                return "betray", False, "tft_retaliate"
+                # Catch repeat betrayal with Counter (+15/-15) instead of trading -5/-5!
+                want_double = can_double and (score_diff < 0 or opp_betrays >= 2 or has_high_stakes)
+                return "counter", want_double, "tft_counter_betrayal"
+            if opp_last == "counter" or opp_decl == "counter":
+                # Trust beats Counter (+15/-15) cleanly
+                want_double = can_double and opp_counters >= 2
+                return "trust", want_double, "tft_punish_counter"
             if opp_last is None and opp_decl == "betray":
-                return "betray", False, "tft_preempt_threat"
-            # Trust (opening or mirroring opponent's trust)
-            want_double = can_double and (max(opp_streak, mutual_streak) >= 2) and my_score < pass_threshold
+                return "counter", False, "tft_preempt_counter"
+            want_double = can_double and (max(opp_streak, mutual_streak) >= 2) and (has_high_stakes or score_diff <= 0)
             return "trust", want_double, "tft_mirror_trust"
 
-        # 2. Generous Tit-for-Tat (`宽容信约派`)
+        # 2. Generous Tit-for-Tat (`宽容信约派`): Forgives 1 betray, uses Trust to beat Counter, Counters repeat betrayers
         if arch == "generous_tft":
             if has_insurance:
-                want_double = can_double and (need > 0 or has_high_stakes)
+                want_double = can_double and (has_high_stakes or score_diff <= 0)
                 return "trust", want_double, "insured_coop"
             if opp_betrays >= 2 and (opp_last == "betray" or opp_decl == "betray"):
-                return "betray", False, "gtft_double_betray_retaliate"
+                want_double = can_double and (score_diff < 0 or has_high_stakes)
+                return "counter", want_double, "gtft_counter_serial_betrayer"
             if opp_decl == "betray" and opp_betrays >= 1:
-                return "betray", False, "gtft_threat_defense"
-            # Forgive single isolated betrayal (especially under signal noise) and push across pass_threshold
-            tag = "gtft_forgive_single" if opp_last == "betray" else "gtft_push_threshold"
+                return "counter", False, "gtft_threat_counter"
+            tag = (
+                "gtft_forgive_single"
+                if opp_last == "betray"
+                else ("gtft_punish_counter" if opp_last == "counter" else "gtft_build_trust")
+            )
             want_double = (
                 can_double
-                and my_score < pass_threshold
                 and opp_last != "betray"
-                and (opp_streak >= 1 or round_no >= 3 or has_high_stakes)
+                and (opp_streak >= 2 or opp_last == "counter" or has_high_stakes)
             )
             return "trust", want_double, tag
 
-        # 3. Opportunist (`诈术机会主义者`)
+        # 3. Opportunist (`诈术机会主义者`): Baits with sweet talk, stabs Trust, pivots to Trust vs Counter, Counters overt Betray
         if arch == "opportunist":
+            # Mind-game layer 2: if we just betrayed last round or opponent threatens Counter,
+            # opponent likely plays Counter -> pivot to Trust to harvest +15/-15!
+            if (my_last == "betray" and opp_last != "betray") or opp_decl == "counter" or predicted == "counter":
+                want_double = can_double and (opp_decl == "counter" or has_high_stakes)
+                return "trust", want_double, "opportunist_anti_counter_trust"
+
+            if (opp_decl == "betray" or (opp_last == "betray" and opp_decl != "trust")) and not has_insurance:
+                want_double = can_double and (score_diff < 0 or opp_betrays >= 2)
+                return "counter", want_double, "opportunist_counter_ambush"
+
             opp_looks_trusting = (
                 leaked == "trust"
                 or opp_decl == "trust"
                 or opp_streak >= 2
                 or (predicted == "trust" and opp_last != "betray")
             )
-            # Don't get caught trusting into an obvious betrayal unless insured
-            if (opp_decl == "betray" or (opp_last == "betray" and opp_decl != "trust")) and not has_insurance:
-                return "betray", False, "opp_defend_against_betray"
-
             ripe_backstab = (
                 is_final
-                or (round_no >= min_rounds and (my_score >= pass_threshold - 20 or opp_looks_trusting))
-                or (opp_streak >= 2 and round_no >= 3 and (my_score >= pass_threshold - 35 or can_double))
+                or (round_no >= min_rounds and opp_looks_trusting)
+                or (opp_streak >= 2 and round_no >= 3)
                 or (has_high_stakes and opp_looks_trusting and round_no >= 2)
+                or (score_diff < -10 and opp_looks_trusting and round_no >= 2)
             )
-            if ripe_backstab and (opp_looks_trusting or is_final):
+            if ripe_backstab and opp_looks_trusting:
                 want_double = can_double and (opp_looks_trusting or has_high_stakes or is_final)
                 return "betray", want_double, "opportunist_lethal_stab"
 
-            # Cooperate early to build trust & climb toward pass_threshold
-            want_double = can_double and has_insurance and my_score < pass_threshold
+            want_double = can_double and has_insurance
             return "trust", want_double, "opportunist_bait_coop"
 
-        # 4. Grim Trigger (`冷酷扳机`)
+        # 4. Grim Trigger (`冷酷扳机`): Loyal until betrayed once, then relentlessly hunts with Counter/Betray reads
         if arch == "grim_trigger":
-            if has_insurance:
-                want_double = can_double and my_score < pass_threshold and not grudge
-                return "trust", want_double, "insured_coop"
+            if has_insurance and not grudge:
+                return "trust", can_double and has_high_stakes, "insured_coop"
             if grudge:
-                mutual_failure = (my_score < pass_threshold) and (
-                    opp_score < pass_threshold or round_no >= max(2, min_rounds - 1)
-                )
-                if mutual_failure and opp_decl == "trust" and not is_final:
-                    return "trust", False, "grim_grudging_truce"
-                want_double = can_double and is_final and opp_decl == "trust"
-                return "betray", want_double, "grim_punish"
+                if opp_decl == "counter" or predicted == "counter":
+                    # Punish suspecting traitor's Counter with Trust (+15/-15) or out-read
+                    return "trust", False, "grim_outread_counter"
+                if opp_last == "betray" or opp_decl == "betray" or predicted == "betray":
+                    want_double = can_double and (score_diff < 0 or is_final or has_high_stakes)
+                    return "counter", want_double, "grim_counter_punish"
+                want_double = can_double and (is_final or opp_decl == "trust")
+                return "betray", want_double, "grim_betray_punish"
             if opp_decl == "betray":
-                return "betray", False, "grim_preempt_threat"
-            want_double = can_double and my_score < pass_threshold and (opp_streak >= 2 or round_no >= 3)
+                return "counter", False, "grim_preempt_counter"
+            want_double = can_double and (opp_streak >= 2 or has_high_stakes)
             return "trust", want_double, "grim_loyal_coop"
 
-        # 5. High Roller (`高倍博弈手`)
+        # 5. High Roller (`高倍博弈手`): High-leverage swings with ×2 Counter comebacks & ×2 Betray ambushes
         if has_insurance:
             return "trust", can_double, "high_roller_insured_allin"
+        if predicted == "betray" or opp_decl == "betray" or (opp_last == "betray" and score_diff <= 0):
+            want_double = can_double and (score_diff < 0 or has_high_stakes or is_final or round_no >= 2)
+            return "counter", want_double, "high_roller_counter_swing"
+        if predicted == "counter" or opp_decl == "counter" or opp_last == "counter":
+            return "trust", can_double and (has_high_stakes or is_final or score_diff <= 0), "high_roller_trust_anti_counter"
         if is_final:
-            if my_score >= pass_threshold or opp_last == "betray" or opp_score >= my_score:
-                want_double = can_double and (predicted == "trust" or opp_decl == "trust" or opp_last != "betray")
-                return "betray", want_double, "high_roller_final_stab"
-            return "trust", can_double, "high_roller_final_coop"
-        if opp_last == "betray" and opp_decl != "trust":
-            return "betray", False, "high_roller_counter_hold_chip"
-        if my_score >= pass_threshold and (opp_streak >= 2 or has_high_stakes) and opp_decl != "betray":
+            if score_diff <= 0 or opp_decl == "trust":
+                return "betray", can_double, "high_roller_final_stab"
+            return "counter", can_double, "high_roller_final_counter"
+        if (opp_streak >= 2 or has_high_stakes) and opp_decl != "betray":
             return "betray", can_double, "high_roller_double_stab"
-        if my_score < pass_threshold and (opp_streak >= 1 or opp_decl == "trust" or round_no == 1):
-            want_double = can_double and (has_high_stakes or round_no >= 2 or need >= 25 or my_score < pass_threshold)
+        if round_no == 1 or opp_decl == "trust":
+            want_double = can_double and (has_high_stakes or round_no >= 2)
             return "trust", want_double, "high_roller_double_coop"
-        choice = "trust" if opp_trust_val >= 46 else "betray"
+        choice = "trust" if opp_trust_val >= 52 else ("counter" if opp_betrays > opp_counters else "betray")
         want_double = can_double and (has_high_stakes or round_no >= 2)
         return choice, want_double, "high_roller_pressure_play"
 
@@ -944,8 +1013,7 @@ class TrustBetrayalBotBrain:
         round_no = ctx["round_no"]
         my_score = ctx["my_score"]
         opp_score = ctx["opp_score"]
-        threshold = ctx["pass_threshold"]
-        need = ctx["need_points"]
+        score_diff = ctx["score_diff"]
         my_chips = ctx["my_chips"]
         opp_last = ctx["opp_last_move"]
         opp_decl = ctx["opp_declared"]
@@ -965,16 +1033,20 @@ class TrustBetrayalBotBrain:
         self._planned_choice = planned_choice
         self._planned_double = planned_double
 
+        choice_zh_map = {"trust": "信任", "betray": "背叛", "counter": "反制"}
+        planned_zh = choice_zh_map.get(planned_choice, planned_choice)
+        diff_label = f"领先 {score_diff} 分" if score_diff > 0 else (f"落后 {-score_diff} 分" if score_diff < 0 else "平分")
+
         # Context clause fragments
         effect_bits: list[str] = []
         if has_insurance:
-            effect_bits.append("这轮有「信任保险」兜底，合作零风险")
+            effect_bits.append("这轮有「信任保险」兜底，出信任不怕背刺")
         if has_high_stakes:
-            effect_bits.append("本轮「高倍对赌」收益翻倍")
+            effect_bits.append("本轮「高倍奖金轮」盈亏翻倍")
         if has_fog:
-            effect_bits.append("虽然「黑匣迷雾」遮住了底牌细节")
+            effect_bits.append("虽然「暗箱迷雾」会遮住本轮结果")
         if sudden_death:
-            effect_bits.append("终局决胜的最后一轮已经敲响")
+            effect_bits.append("终局警报已拉响，这是最后一轮")
         elif is_final:
             effect_bits.append("这是固定赛制的最终回合")
         effect_prefix = f"{'，'.join(effect_bits)}，" if effect_bits else ""
@@ -987,190 +1059,199 @@ class TrustBetrayalBotBrain:
 
         # Determine public `declared_intent` and expressive Chinese `message` + contrasting `inner_thought`
         if arch == "opportunist":
-            # Talks sweetly (`trust`) unless opponent already overtly declared `betray`
-            if opp_decl == "betray" and not has_insurance:
-                declared = "undecided"
+            if planned_choice == "counter":
+                declared = "counter" if opp_decl == "betray" else "undecided"
                 msg = (
-                    f"{effect_prefix}{opp}，你刚放话要背叛可太伤感情了！"
-                    f"现在我 {my_score} 分、你 {opp_score} 分，及格线是 {threshold} 分，互卡 0 分谁也过不了线，不如都退一步谈合作？"
+                    f"{effect_prefix}{opp}，你刚亮出背叛意图可太明显了！"
+                    f"现在我 {my_score} 分、你 {opp_score} 分（{diff_label}），互背双扣 -5 谁也不划算，不如重新谈合作？"
                 )
                 thought = (
-                    f"【{arch_label}】{opp} 公开亮了背叛姿态，先打感情牌试探软化对方；"
-                    "如果对方不松口，暗牌阶段直接出背叛防白给！"
+                    f"【{arch_label}】{opp} 杀气外露，嘴上劝和麻痹对方，"
+                    f"暗牌直接架起「反制」抓包反杀（+15/-15{'，再拍 ×2' if planned_double else ''}）！"
+                )
+            elif tag == "opportunist_anti_counter_trust":
+                declared = "betray" if not opp_decl == "trust" else "undecided"
+                msg = (
+                    f"{effect_prefix}{opp}，你不会以为我这轮还会继续偷袭吧？"
+                    "现在局面这么紧，我手里的牌你可未必猜得准！"
+                )
+                thought = (
+                    f"【{arch_label}】故意释放压迫感引诱 {opp} 架「反制」，"
+                    "暗牌反手出「信任」稳吃对方多疑反制（+15/-15）！"
+                )
+            elif planned_choice == "betray":
+                declared = "trust"
+                msg = (
+                    f"{noise_excuse}{effect_prefix}{opp}，咱们前面配合得这么默契，互背两败俱伤各扣 -5 太亏了。"
+                    "这轮我诚意拉满继续出信任，稳稳双赢 +10！"
+                )
+                dbl_note = "再拍下 ×2 双倍筹码一刀收割 +40/-20！" if planned_double else "稳吃 +20/-10 拉开 30 分差！"
+                thought = (
+                    f"【{arch_label}】嘴上画饼稳住 {opp}（当前连信 {ctx['opp_trust_streak']} 轮），"
+                    f"暗牌直接出「背叛」，{dbl_note}"
                 )
             else:
                 declared = "trust"
-                if planned_choice == "betray":
-                    if opp_decl == "trust":
-                        msg = (
-                            f"{noise_excuse}{effect_prefix}太好了 {opp}！既然你表态互信，我当然全力配合！"
-                            f"大家稳拿合作分一起冲过 {threshold} 分及格线，我这轮绝对出信任，放心吧！"
-                        )
-                    else:
-                        msg = (
-                            f"{noise_excuse}{effect_prefix}{opp}，咱们前面节奏这么稳，千万别在这时候互相猜忌。"
-                            f"离 {threshold} 分生存线就差几步，这轮我稳稳出信任，咱们握手双赢！"
-                        )
-                    dbl_note = "再拍下 ×2 双倍筹码一刀收割 +40 分！" if planned_double else "稳吃 +20 分落袋为安！"
-                    thought = (
-                        f"【{arch_label}】嘴上疯狂画饼承诺互信稳住 {opp}（当前连信 {ctx['opp_trust_streak']} 轮），"
-                        f"暗牌阶段直接反手出背叛，{dbl_note}"
-                    )
-                else:
-                    msg = (
-                        f"{noise_excuse}{effect_prefix}{opp}，开局最重要的是先一起把分数抬向 {threshold} 分及格线。"
-                        "我这轮诚意拉满选信任，咱们先建立互信基础，后面收益才大！"
-                    )
-                    thought = (
-                        f"【{arch_label}】当前仅 {my_score}/{threshold} 分，现在动刀太早会毁掉口碑；"
-                        f"先配合 {opp} 刷高信任连击并靠近及格线，等肥了再下重手！"
-                    )
+                msg = (
+                    f"{noise_excuse}{effect_prefix}{opp}，现在我 {my_score} 分、你 {opp_score} 分，"
+                    "互背各扣 -5 只会白白掉分。这轮我先亮诚意出信任，咱们稳扎稳打！"
+                )
+                thought = (
+                    f"【{arch_label}】先配合 {opp} 培养信任惯性，等对方放下防备不再架反制再找机会重手收割！"
+                )
 
         elif arch == "tit_for_tat":
-            if planned_choice == "betray":
-                if tag == "endgame_safe_stab":
-                    declared = "trust" if not opp_broke else "undecided"
+            if planned_choice == "counter":
+                declared = "counter"
+                if opp_broke:
                     msg = (
-                        f"{effect_prefix}{opp}，走到收官局都不容易，我目前 {my_score} 分、你 {opp_score} 分，"
-                        f"保持体面合作冲过 {threshold} 分线才是最稳妥的选择。"
-                    )
-                    thought = (
-                        f"【{arch_label}】我已拿到 {my_score} 分稳过 {threshold} 分及格线，且这是终局回合！"
-                        f"出背叛最坏也是 +0 不掉线，若 {opp} 出信任就能{'开 ×2 ' if planned_double else ''}一击锁定胜局！"
+                        f"{effect_prefix}{opp}，上轮你嘴上说信任转头却背刺我！"
+                        "这次别想再靠连背占便宜，我已经准备好反制抓你了！"
                     )
                 else:
-                    declared = "betray" if opp_last == "betray" else "undecided"
-                    if opp_broke:
-                        msg = (
-                            f"{effect_prefix}{opp}，上轮你嘴上说信任转头却背刺我！"
-                            "我奉行一报还一报，这轮必须让你付出代价，除非你先证明诚意。"
-                        )
-                    else:
-                        msg = (
-                            f"{effect_prefix}{opp}，我的原则很清楚：你上轮出背叛，这轮我就奉陪到底。"
-                            f"想重回合作过 {threshold} 分线，得看你接下来怎么收场。"
-                        )
-                    thought = (
-                        f"【{arch_label}】按一报还一报原则，对 {opp} 上轮的背叛必须即时反制，"
-                        "绝不惯着对方白嫖 +20 分！"
+                    msg = (
+                        f"{effect_prefix}{opp}，你上轮动了背叛，再想靠连背锁局可没那么容易——"
+                        "记住反制抓背叛是 +15/-15，这轮我绝不手软！"
                     )
+                thought = (
+                    f"【{arch_label}】{opp} 上轮背叛，若跟着互背只会各扣 -5；"
+                    f"果断改用「反制」迎击（{'加倍 ×2 ' if planned_double else ''}追回 30+ 分差）！"
+                )
+            elif planned_choice == "betray":
+                declared = "undecided"
+                msg = (
+                    f"{effect_prefix}{opp}，走到决胜局了（我 {my_score} 分 vs 你 {opp_score} 分），"
+                    "这一手咱们各自凭推理说话吧。"
+                )
+                thought = (
+                    f"【{arch_label}】终局且当前{diff_label}，预判 {opp} 会偏信任，果断出「背叛」搏一把翻盘！"
+                )
             else:
                 declared = "trust"
-                if opp_last == "trust":
-                    chip_hint = "而且我准备加码合作把分数一口气拉过线！" if planned_double else "继续保持互信节拍！"
+                if opp_last == "counter":
                     msg = (
-                        f"{noise_excuse}{effect_prefix}{opp}，你上轮守约很有格局，我一报还一报也绝不负你！"
-                        f"目前还差 {need} 分过 {threshold} 分线，这轮继续握手信任，{chip_hint}"
+                        f"{noise_excuse}{effect_prefix}{opp}，上轮你防备心太重架了反制，但我还是愿意回归互信。"
+                        "你再多疑架反制，可是会白白送我 +15/-15 的！"
+                    )
+                    thought = (
+                        f"【{arch_label}】{opp} 刚出过反制，这轮用「信任」既能恢复合作也能正克对方继续反制！"
                     )
                 else:
                     msg = (
-                        f"{noise_excuse}{effect_prefix}{opp}，我一贯奉行一报还一报：开局先亮善意出信任，"
-                        f"只要你守约我就一路合作到过 {threshold} 分线，背刺则必反击！"
+                        f"{noise_excuse}{effect_prefix}{opp}，我奉行清晰原则：合作就互信各 +10，"
+                        "背叛就反制抓包，绝不互相内耗扣 -5！"
                     )
-                thought = (
-                    f"【{arch_label}】当前 {my_score}/{threshold} 分，{opp} 近期表现可信（信任度 {ctx['opp_trust_val']}），"
-                    f"继续镜像合作{'并考虑亮 ×2 筹码加速过线' if planned_double else '稳步积攒 +10 分'}。"
-                )
+                    thought = (
+                        f"【{arch_label}】当前 {my_score} vs {opp_score}（{diff_label}），"
+                        f"继续以「信任」维持节奏{'并考虑拍 ×2 筹码' if planned_double else ''}。"
+                    )
 
         elif arch == "generous_tft":
-            if planned_choice == "betray":
-                declared = "betray"
+            if planned_choice == "counter":
+                declared = "counter"
                 msg = (
-                    f"{effect_prefix}{opp}，我已经给过你一次机会了，可你接连背叛耗尽了我的善意。"
-                    "宽容不是任人宰割，这轮我绝不再单方面选信任！"
+                    f"{effect_prefix}{opp}，我已经宽容过你一次，但你接连背叛耗尽了我的耐心。"
+                    "这轮我直接设伏反制，再敢背刺就吃 -15 吧！"
                 )
                 thought = (
-                    f"【{arch_label}】{opp} 已经对我背叛 {ctx['opp_betrays_vs_us']} 次，突破了宽容底线，"
-                    "这轮必须亮背叛止损并立威！"
+                    f"【{arch_label}】{opp} 已经对我背叛 {ctx['opp_betrays_vs_us']} 次，突破宽容底线，"
+                    "改用「反制」精准反杀对方连背惯性！"
                 )
             else:
                 declared = "trust"
                 if opp_last == "betray":
-                    noise_bit = "很可能是信号噪声导致的误伤，" if enable_noise else "我就当你一时糊涂，"
+                    noise_bit = "也许只是信号噪声误翻，" if enable_noise else "我就当你试探了一次，"
                     msg = (
-                        f"{noise_excuse}{effect_prefix}{opp}，上轮虽然被你扎了一刀，但{noise_bit}"
-                        f"现在我 {my_score} 分离 {threshold} 分及格线还差 {need} 分，我再宽容信你一次，别让我失望！"
+                        f"{noise_excuse}{effect_prefix}{opp}，上轮虽然挨了你一刀，但{noise_bit}"
+                        "互背只会双扣 -5，我再宽容信你一次，别逼我下次反制！"
                     )
                     thought = (
-                        f"【{arch_label}】虽然上轮遭 {opp} 背叛，但仅此一次"
-                        f"{'且本局开启了信号噪声' if enable_noise else ''}，主动释怀拉回合作轨道才能稳过 {threshold} 分线。"
+                        f"【{arch_label}】仅被背叛一次，主动给台阶；同时若 {opp} 以为我要反制而也架反制，"
+                        "我出「信任」还能顺手吃下 +15/-15！"
                     )
                 else:
                     msg = (
-                        f"{noise_excuse}{effect_prefix}{opp}，这局有 {threshold} 分生存及格线，互撕只会双双出局。"
-                        f"我目前 {my_score} 分，这轮坚定出信任，咱们踏实合作双双过线！"
+                        f"{noise_excuse}{effect_prefix}{opp}，当前我 {my_score} 分、你 {opp_score} 分，"
+                        "三元牌面里只有互信是双赢 +10/+10，我坚定出信任，多疑架反制的人反而吃亏！"
                     )
                     thought = (
-                        f"【{arch_label}】坚持宽容合作路线，距离 {threshold} 分及格线还差 {need} 分，"
-                        f"{'有筹码可以顺势 ×2 加快冲线！' if planned_double else '稳扎稳打推进互信连击。'}"
+                        f"【{arch_label}】坚持宽容互信路线，既能稳拿 +10 也能反吃对手多余的「反制」！"
                     )
 
         elif arch == "grim_trigger":
-            if grudge and planned_choice == "trust" and not has_insurance:
-                declared = "trust"
+            if grudge and planned_choice == "counter":
+                declared = "counter"
                 msg = (
-                    f"{effect_prefix}{opp}，之前那笔背叛账我可一字没忘！但现在咱俩分数（{my_score}/{opp_score}）"
-                    f"都在 {threshold} 分生存线之下，再互卡 0 分谁也活不了。这轮勉强临时停火，敢再耍花样必死磕到底！"
+                    f"{effect_prefix}{opp}，背叛我一次就是永久猎杀名单！"
+                    "你以为靠连背就能稳赢？我这轮架好反制等你撞枪口，让你血亏 -15！"
                 )
                 thought = (
-                    f"【{arch_label}】本该对叛徒 {opp} 永久拉黑，但双双低于 {threshold} 分会一起判负，"
-                    "咬牙接受临时停火先活过生存线，绝不押双倍筹码防再次被坑！"
+                    f"【{arch_label}】{opp} 已触发冷酷扳机，判断对方不敢轻易信任，直接架「反制」抓背刺反杀！"
                 )
-            elif grudge and not has_insurance:
+            elif grudge and planned_choice == "betray":
                 declared = "betray"
                 msg = (
-                    f"{effect_prefix}{opp}，我早就把丑话说在前面——背叛我一次就是永久黑名单！"
-                    "复仇扳机已经扣下，这轮别幻想我会心软出信任！"
+                    f"{effect_prefix}{opp}，别指望我原谅叛徒！之前那刀的账，这轮加倍讨回来！"
                 )
                 thought = (
-                    f"【{arch_label}】{opp} 已经触发冷酷扳机，绝不原谅叛徒！"
-                    f"坚决出背叛让对方一分都占不到便宜{'，终局顺手开 ×2 重创对方' if planned_double else ''}。"
+                    f"【{arch_label}】{opp} 试图求饶示好，绝不心软，直接出「背叛」痛击！"
+                )
+            elif grudge and planned_choice == "trust":
+                declared = "counter"
+                msg = (
+                    f"{effect_prefix}{opp}，你肯定在猜我这轮会不会背叛吧？随便你防，我奉陪到底！"
+                )
+                thought = (
+                    f"【{arch_label}】虽已记仇，但读出 {opp} 这轮要出「反制」防我，故意反手出「信任」倒打一耙拿 +15/-15！"
                 )
             else:
-                declared = "trust" if planned_choice == "trust" else "betray"
+                declared = "trust" if planned_choice == "trust" else "counter"
                 if planned_choice == "trust":
                     msg = (
-                        f"{noise_excuse}{effect_prefix}{opp}，我是最守信的盟友，也是最记仇的敌人："
-                        f"只要你一直合作，我就陪你稳拿分过 {threshold} 分线；但凡背叛我一次，后面全盘拉黑！"
+                        f"{noise_excuse}{effect_prefix}{opp}，只要你守约，我就是最稳的盟友；"
+                        "但凡敢背叛一次，后面每轮我都盯着你反制和复仇！"
                     )
-                    thought = (
-                        f"【{arch_label}】{opp} 尚未越线，保持绝对忠诚并提前亮明威慑红线，"
-                        f"同时冲向 {threshold} 分及格线（当前差 {need} 分）。"
-                    )
+                    thought = f"【{arch_label}】{opp} 尚未越线，先亮威慑红线并保持忠诚合作。"
                 else:
-                    msg = f"{effect_prefix}{opp}，你先挑衅威胁背叛，就别怪我提前扣下扳机反制了！"
-                    thought = f"【{arch_label}】{opp} 在谈判桌上公然放话背叛，立即启动强硬反制！"
+                    msg = f"{effect_prefix}{opp}，你先放话背叛，那就别怪我提前架起反制等你了！"
+                    thought = f"【{arch_label}】{opp} 公开挑衅背叛，果断提前架「反制」抓包！"
 
         else:  # high_roller (`高倍博弈手`)
-            if planned_choice == "trust" and planned_double:
-                declared = "trust"
+            if planned_choice == "counter" and planned_double:
+                declared = "undecided"
                 msg = (
-                    f"{noise_excuse}{effect_prefix}{opp}，玩小打小闹太慢了！我手里握着 {my_chips} 枚双倍筹码，"
-                    f"这轮准备直接推筹码上桌拉满倍率，敢不敢一起出信任直接冲穿 {threshold} 分线？"
+                    f"{effect_prefix}{opp}，现在分差 {diff_label}，手里还捏着 {my_chips} 枚双倍筹码！"
+                    "高倍局里负分也会加倍，你敢不敢继续出背叛跟我对赌一把？"
                 )
                 thought = (
-                    f"【{arch_label}】当前 {my_score}/{threshold} 分、余 {my_chips} 筹码，"
-                    f"借高倍气势锁定 {opp} 一起出信任，用 ×2 筹码一口气暴涨冲线！"
+                    f"【{arch_label}】预判 {opp} 想偷袭或继续背叛，直接「反制 + ×2 筹码」豪赌单轮净赚 60 分差！"
                 )
             elif planned_choice == "betray" and planned_double:
                 declared = "trust" if (is_final or has_high_stakes) else "undecided"
                 msg = (
-                    f"{effect_prefix}{opp}，现在局面已经到了拼胆量的分水岭（我 {my_score} 分 vs 你 {opp_score} 分）！"
-                    f"我筹码就捏在手心，高倍博弈局，你想清楚这轮敢不敢接招！"
+                    f"{effect_prefix}{opp}，玩小打小闹没意思（我 {my_score} 分 vs 你 {opp_score} 分），"
+                    f"我筹码就压在桌上，这轮敢不敢接招一起拉满倍率？"
                 )
                 thought = (
-                    f"【{arch_label}】先用气场和筹码施压扰乱 {opp} 判断，"
-                    "暗牌阶段果断拍出「背叛 + ×2 筹码」豪赌一波暴击拉爆分差！"
+                    f"【{arch_label}】施压扰乱 {opp} 判断，暗牌果断拍出「背叛 + ×2 筹码」一波暴击！"
+                )
+            elif planned_choice == "trust" and planned_double:
+                declared = "trust"
+                msg = (
+                    f"{noise_excuse}{effect_prefix}{opp}，我握着 {my_chips} 枚双倍筹码，准备推高倍合作，"
+                    "就算你胆小架反制，我这手信任也能照单全收！"
+                )
+                thought = (
+                    f"【{arch_label}】预判 {opp} 偏信任或架反制，拍「信任 + ×2」双向通吃（+20/+20 或 +20/-20）！"
                 )
             else:
-                declared = "trust" if planned_choice == "trust" else "undecided"
+                declared = "trust" if planned_choice == "trust" else ("counter" if planned_choice == "counter" else "undecided")
                 msg = (
-                    f"{noise_excuse}{effect_prefix}{opp}，这轮我先试探一手节奏（当前 {my_score}/{threshold} 分），"
-                    f"手里还留着 {my_chips} 枚双倍筹码，合作痛快的话下轮咱们直接玩大的！"
+                    f"{noise_excuse}{effect_prefix}{opp}，当前 {my_score} vs {opp_score}（{diff_label}），"
+                    f"我手里还留着 {my_chips} 枚双倍筹码，先看看你这轮的成色！"
                 )
                 thought = (
-                    f"【{arch_label}】本轮先按「{planned_choice}」稳住局面并保留筹码威慑，"
-                    f"紧盯 {opp} 的反应寻找下一波高倍爆发点。"
+                    f"【{arch_label}】本轮拟定「{planned_zh}」观察 {opp} 心理层级，蓄力寻找双倍暴击时机。"
                 )
 
         # Enforce schema enum for `declared_intent`
@@ -1182,8 +1263,8 @@ class TrustBetrayalBotBrain:
         self._last_declared_intent[round_no] = declared
 
         strategy_note = (
-            f"【{arch_label}】第{round_no}轮谈判：宣称{declared}，拟定暗牌{planned_choice}"
-            f"{'(×2)' if planned_double else ''}；距及格线差{need}分。"
+            f"【{arch_label}】第{round_no}轮谈判：宣称{declared}，拟定暗牌{planned_zh}"
+            f"{'(×2)' if planned_double else ''}；当前{my_score}分({diff_label})。"
         )
         return ActionSubmission(
             turn_token=packet.turn_token or "",
@@ -1211,8 +1292,7 @@ class TrustBetrayalBotBrain:
         round_no = ctx["round_no"]
         my_score = ctx["my_score"]
         opp_score = ctx["opp_score"]
-        threshold = ctx["pass_threshold"]
-        need = ctx["need_points"]
+        score_diff = ctx["score_diff"]
         my_chips = ctx["my_chips"]
         opp_decl = ctx["opp_declared"]
         has_insurance = ctx["has_insurance"]
@@ -1229,20 +1309,21 @@ class TrustBetrayalBotBrain:
             choice = allowed_choices[0]
         use_double = bool(want_double and can_double)
 
-        choice_zh = "信任" if choice == "trust" else "背叛"
+        choice_zh_map = {"trust": "信任", "betray": "背叛", "counter": "反制"}
+        choice_zh = choice_zh_map.get(choice, choice)
         dbl_zh = "并拍下 ×2 双倍筹码" if use_double else ("（无剩余筹码）" if my_chips <= 0 else "，保留双倍筹码")
         my_declared_this_round = self._last_declared_intent.get(round_no)
+        diff_label = f"领先 {score_diff} 分" if score_diff > 0 else (f"落后 {-score_diff} 分" if score_diff < 0 else "平分")
 
-        # Craft vivid Chinese inner_thought highlighting deception / survival pressure / effects
         extra_tags: list[str] = []
         if has_insurance:
             extra_tags.append("信任保险护体")
         if has_high_stakes:
-            extra_tags.append("高倍回合加成")
+            extra_tags.append("高倍奖金轮")
         if has_fog:
-            extra_tags.append("黑匣迷雾盲判")
+            extra_tags.append("暗箱迷雾盲判")
         if ctx["sudden_death"]:
-            extra_tags.append("终局骤死")
+            extra_tags.append("终局警报")
         elif is_final:
             extra_tags.append("最终回合")
         if ctx["leaked_move"]:
@@ -1251,45 +1332,40 @@ class TrustBetrayalBotBrain:
 
         if my_declared_this_round == "trust" and choice == "betray":
             thought = (
-                f"【{arch_label}】{tag_str}刚才谈判桌上嘴上答应 {opp} 一起合作，其实暗藏杀机！"
-                f"对手宣称「{opp_decl or '未表态'}」（预判出 {ctx['predicted_move']}），我当前 {my_score}/{threshold} 分，"
-                f"暗牌果断反手出【{choice_zh}】{dbl_zh}，一举收割超额分差！"
+                f"【{arch_label}】{tag_str}刚才谈判桌上嘴上答应 {opp} 互信，其实暗藏杀机！"
+                f"对手宣称「{opp_decl or '未表态'}」（预判出 {ctx['predicted_move']}），我当前 {my_score} 分（{diff_label}），"
+                f"暗牌果断出【{choice_zh}】{dbl_zh}收割分差！"
+            )
+        elif choice == "counter":
+            thought = (
+                f"【{arch_label}】{tag_str}读出 {opp} 这轮大概率要动「背叛」（当前 {my_score} vs {opp_score}，{diff_label}），"
+                f"与其跟着互背双扣 -5，不如直接架起【{choice_zh}】{dbl_zh}抓包反杀（+15/-15）！"
+            )
+        elif tag in ("opportunist_anti_counter_trust", "tft_punish_counter", "grim_outread_counter", "high_roller_trust_anti_counter"):
+            thought = (
+                f"【{arch_label}】{tag_str}判断 {opp} 防备心重准备架「反制」，反其道而行之落子【{choice_zh}】{dbl_zh}，"
+                "既避免撞上反制又能正克多疑拿 +15/-15！"
             )
         elif tag == "gtft_forgive_single":
             thought = (
-                f"【{arch_label}】{tag_str}虽然上轮 {opp} 出了背叛，但单次失信可能是噪声或误判，"
-                f"距离 {threshold} 分及格线还差 {need} 分，选择以宽容出【{choice_zh}】{dbl_zh}拉回双赢！"
-            )
-        elif tag == "grim_grudging_truce":
-            thought = (
-                f"【{arch_label}】{tag_str}对 {opp} 仍有前仇，但我 {my_score} 分、对手 {opp_score} 分都没过 {threshold} 分线，"
-                f"再互卡 0 分就是双输！忍气吞声出一手【{choice_zh}】临时停火冲线，绝不压双倍筹码！"
-            )
-        elif tag == "grim_punish":
-            thought = (
-                f"【{arch_label}】{tag_str}{opp} 早已触怒冷酷扳机，绝不给叛徒任何偷分机会，"
-                f"冰冷锁定【{choice_zh}】{dbl_zh}！"
-            )
-        elif tag == "endgame_safe_stab":
-            thought = (
-                f"【{arch_label}】{tag_str}已经 {my_score} 分稳稳越过 {threshold} 分及格线，且迎来最后一轮！"
-                f"出背叛底线保 0 不掉线、抓到信任暴赚 +20/+40，果断收刀出【{choice_zh}】{dbl_zh}！"
+                f"【{arch_label}】{tag_str}虽然上轮 {opp} 出了背叛，但单次失信未必是死敌，"
+                f"出【{choice_zh}】{dbl_zh}既能修复互信也能克制对手防反扑的「反制」！"
             )
         elif arch == "high_roller" and use_double:
             thought = (
-                f"【{arch_label}】{tag_str}高倍博弈手从不手软！当前 {my_score}/{threshold} 分，"
-                f"预判 {opp} 出 {ctx['predicted_move']}，直接亮【{choice_zh}】{dbl_zh}把赔率拉满！"
+                f"【{arch_label}】{tag_str}高倍博弈手从不手软！当前 {my_score} vs {opp_score}（{diff_label}），"
+                f"预判 {opp} 出 {ctx['predicted_move']}，直接亮【{choice_zh}】{dbl_zh}放大胜负杠杆！"
             )
         else:
             thought = (
-                f"【{arch_label}】{tag_str}当前 {my_score}/{threshold} 分（差 {need} 分过线，对手 {opp} 为 {opp_score} 分），"
-                f"结合历史表现与谈判信号（对手宣称 {opp_decl or '无'}，信任度 {ctx['opp_trust_val']}），"
+                f"【{arch_label}】{tag_str}当前 {my_score} 分 vs {opp} {opp_score} 分（{diff_label}），"
+                f"结合历史出牌与谈判信号（对手宣称 {opp_decl or '无'}，预判 {ctx['predicted_move']}），"
                 f"最终落子【{choice_zh}】{dbl_zh}。"
             )
 
         strategy_note = (
             f"【{arch_label}】第{round_no}轮落子{choice_zh}"
-            f"{'+×2' if use_double else ''}({tag})；己方{my_score}分/及格线{threshold}分。"
+            f"{'+×2' if use_double else ''}({tag})；己方{my_score}分({diff_label})。"
         )
         return ActionSubmission(
             turn_token=packet.turn_token or "",
@@ -1316,56 +1392,52 @@ class TrustBetrayalBotBrain:
         arch_label = ctx["arch_label"]
         my_seat = ctx["my_seat"]
         my_score = ctx["my_score"]
-        threshold = ctx["pass_threshold"]
         scores: dict[str, int] = ctx["scores"]
         outcome = pub.get("outcome") if isinstance(pub.get("outcome"), dict) else {}
         winners = outcome.get("winner_seats") or []
 
         my_trusts = ctx["trust_counts"].get(my_seat, 0)
         my_betrays = ctx["betray_counts"].get(my_seat, 0)
-        passed = my_score >= threshold
-        won = my_seat in winners if winners else (passed and my_score == max(scores.values(), default=my_score))
-
-        # Identify highest scorer for fun banter
+        my_counters = ctx["counter_counts"].get(my_seat, 0)
+        top_score = max(scores.values(), default=my_score)
+        won = my_seat in winners if winners else (my_score == top_score)
         top_seat = max(scores, key=lambda s: scores[s]) if scores else my_seat
-        top_score = scores.get(top_seat, my_score)
 
         if won:
-            result_line = f"最终砍下 {my_score} 分稳过 {threshold} 分及格线拿下胜利！"
-        elif passed:
-            result_line = f"虽然拿到了 {my_score} 分顺利越过 {threshold} 分生存线，还是惜败给 {top_seat}（{top_score} 分）！"
+            result_line = f"最终以 {my_score} 分登顶拿下胜利！"
         else:
-            result_line = f"最后只拿到 {my_score} 分，倒在 {threshold} 分生存线门外，真是又气又服！"
+            result_line = f"最终拿到 {my_score} 分，惜败给 {top_seat}（{top_score} 分）！"
 
+        stat_tag = f"信任 {my_trusts} / 背叛 {my_betrays} / 反制 {my_counters}"
         if arch == "opportunist":
             comment = (
-                f"摊牌啦！我是【{arch_label}】，全场合作 {my_trusts} 次、暗下黑手 {my_betrays} 次，"
-                f"{result_line} 刚才谈判桌上那些甜言蜜语可别记仇呀，下局再演！"
+                f"摊牌啦！我是【{arch_label}】（{stat_tag}），"
+                f"{result_line} 三元读心太刺激了，谈判桌上的虚虚实实可别记仇呀！"
             )
         elif arch == "tit_for_tat":
             comment = (
-                f"复盘一下，我这把打的是【{arch_label}】（信任 {my_trusts} / 背叛 {my_betrays}），"
-                f"{result_line} 你敬我一尺我还你一丈，这场心理博弈太有意思了！"
+                f"复盘一下，我这把打的是【{arch_label}】（{stat_tag}），"
+                f"{result_line} 你背刺我就反制抓包，你设伏我就信任反吃，太烧脑了！"
             )
         elif arch == "generous_tft":
             comment = (
-                f"我是【{arch_label}】，整局都在努力修补信任（合作 {my_trusts} 次、反击 {my_betrays} 次），"
-                f"{result_line} 只要大家肯携手冲线，信任的复利永远最香！"
+                f"我是【{arch_label}】（{stat_tag}），"
+                f"{result_line} 信任不仅能合作共赢，还能反吃多疑的反制，心态稳才是硬道理！"
             )
         elif arch == "grim_trigger":
             comment = (
-                f"亮底牌：我是【{arch_label}】（合作 {my_trusts} / 背叛 {my_betrays}），"
-                f"{result_line} 记住我的铁律——别背叛我，不然就算玉石俱焚也要扣下扳机！"
+                f"亮底牌：我是【{arch_label}】（{stat_tag}），"
+                f"{result_line} 记住我的铁律——敢背叛一次，后面每轮我都盯着你的出招习惯猎杀！"
             )
         else:  # high_roller
             comment = (
-                f"爽翻了！我是【{arch_label}】（合作 {my_trusts} / 背叛 {my_betrays}），"
-                f"{result_line} 玩信任与背叛就得敢拍双倍筹码，下把继续加注！"
+                f"爽翻了！我是【{arch_label}】（{stat_tag}），"
+                f"{result_line} 双倍筹码配反制抓包，一回合就能把胜负天平掀翻，下把继续！"
             )
 
         comment = _clamp_text(comment, schema, "comment", default_max=240)
-        thought = f"【{arch_label}】赛局尘埃落定（终分 {my_score}/{threshold}），在复盘茶话会畅快点评本局博弈！"
-        strategy_note = f"【{arch_label}】终局复盘：最终{my_score}分（及格线{threshold}分），合作{my_trusts}次/背叛{my_betrays}次。"
+        thought = f"【{arch_label}】赛局尘埃落定（终分 {my_score}），在复盘茶话会畅快点评本局三元心理博弈！"
+        strategy_note = f"【{arch_label}】终局复盘：最终{my_score}分（{stat_tag}）。"
         return ActionSubmission(
             turn_token=packet.turn_token or "",
             ack_seq=packet.cursor_seq,

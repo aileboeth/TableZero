@@ -373,6 +373,8 @@ def _load_submission_payload(args: argparse.Namespace) -> tuple[dict[str, Any], 
         submission["action_type"] = args.action_type
     if args.inner_thought is not None:
         submission["inner_thought"] = args.inner_thought
+    if args.spectator_note is not None:
+        submission["spectator_note"] = args.spectator_note
 
     # Validate minimal required ActionSubmission fields before hitting the server
     if not submission.get("turn_token"):
@@ -474,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--ack-seq", type=int, default=None, help="Override ack_seq in payload")
     p_act.add_argument("--action-type", default=None, help="Override action_type in payload")
     p_act.add_argument("--inner-thought", default=None, help="Override inner_thought in payload")
+    p_act.add_argument("--spectator-note", default=None, help="Override spectator_note (in-character spectator commentary)")
     p_act.add_argument(
         "--timeout",
         type=int,

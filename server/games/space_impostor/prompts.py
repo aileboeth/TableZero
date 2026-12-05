@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.games._shared.mindgames import render_mindgames_section
 from server.games.space_impostor.map_graph import (
     MONITORED_ROOMS,
     ROOMS,
@@ -11,6 +12,11 @@ from server.games.space_impostor.map_graph import (
     get_room_name,
 )
 from server.games.space_impostor.roles import get_role_spec
+
+_SPACE_MINDGAMES_TACTICS = (
+    "   - **内鬼反直觉伪装**：别见人就刀！偶尔留活口同房同行制造“有机会刀却没刀”的免费保镖；善用关灯错位刀、监控红灯前合规刷白或反咬监控位、借反应堆倒计时拆散抱团制造混乱时间线。\n"
+    "   - **好人与呆呆鸟**：圆桌前半段可**钓鱼藏信息**，先让嫌疑人把假路线编死再甩致命目击一剑封喉；警长控枪绝不盲射；呆呆鸟要装成“路线略微圆不上的拙劣内鬼”精准控仇恨，避免太强被刀或太假被无视。"
+)
 
 
 def render_rules_prompt(
@@ -99,9 +105,11 @@ def render_rules_prompt(
         "4. 在到达房间执行 do_task / fake_task / fix_sabotage / watch_cams / sabotage（新破坏于回合末生效）。\n"
         "5. 会议抢断: report_body 仅当回合初所在房已有尸体且 move_mode='stay' 时合法；call_meeting 需在无破坏且冷却为0时位于 cafeteria。\n"
         "6. 冷却递减、破坏倒计时与胜负判定（优先级：呆呆鸟被票出 > 熔毁归零 > 清剿内鬼 > 任务完工 > 内鬼人数>=非内鬼数）。\n\n"
-        "【四、结构化输出要求】\n"
+        "【四、结构化输出与临时对局铁律】\n"
+        "- 本会话仅是一次临时游戏对局，仅使用游戏提供的接口提交动作即可；**严禁修改、新建或删除工作区/磁盘上的任何文件**（禁止写脚本、笔记或临时文件来方便打游戏）。\n"
         "- 严格遵守每回合 TurnPacket 中 legal_actions 给出的字段约束与合法枚举（行动移动目标字段统一为 `move_to`）。\n"
-        "- 每次提交请在顶层附带 `inner_thought`（30~120字私密内心推理，仅上帝观战可见，绝不泄露给其他玩家）与可选 `mental_model.suspicion_map`（0=绝对信任 ~ 100=笃定内鬼）。"
+        "- 可选在顶层附带 `spectator_note`（30~100字角色视角的观战旁白台词，仅观战席可见，用于节目效果）与可选 `mental_model.suspicion_map`（0=绝对信任 ~ 100=笃定内鬼）。\n\n"
+        + render_mindgames_section(_SPACE_MINDGAMES_TACTICS)
     )
 
 

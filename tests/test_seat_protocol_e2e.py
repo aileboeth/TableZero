@@ -691,3 +691,64 @@ def test_god_discover_models_and_key_vault_listing(tmp_path: Path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_join_and_game_prompts_forbid_file_modifications_and_avoid_tmp_files() -> None:
+    """All CLI/MCP entry prompts and game L0 rules explicitly forbid touching disk files."""
+    from server.adapters.prompt_templates import PromptGenerator
+
+    gen = PromptGenerator()
+    prompts = gen.generate_join_prompts(
+        base_url="http://127.0.0.1:8765",
+        match_id="m_prompt_guard",
+        seat_id="seat_1",
+        seat_token="st_guard_token",
+        seat_label="测试席位",
+        game_title="信任与背叛",
+        cli_abs_path=str(CLI_SCRIPT),
+    )
+
+    for key in ("powershell", "powershell_b64", "bash", "mcp"):
+        text = prompts[key]
+        assert "临时游戏对话" in text, f"{key} prompt missing temporary-dialogue notice"
+        assert "严禁修改、新建或删除任何文件" in text, f"{key} prompt missing no-file-modification rule"
+        assert "论文腔" in text, f"{key} prompt missing anti-essay table-talk guidance"
+        assert "spectator_note" in text, f"{key} prompt should use spectator_note field"
+        assert "inner_thought" not in text, f"{key} prompt should avoid reasoning-extraction trigger field name"
+        assert "绝对诚实" not in text, f"{key} prompt should avoid reasoning-extraction trigger wording"
+        assert "tablezero-mindgames" not in text, f"{key} prompt should not depend on external agent skill"
+        assert ".arena_tmp_" not in text, f"{key} prompt must not instruct creating temp JSON files"
+        assert "--payload-file" not in text, f"{key} prompt must use zero-disk-write submission"
+
+    # ActionSubmission transparently maps `spectator_note` -> `inner_thought` while keeping backward compat
+    sub_alias = ActionSubmission(
+        turn_token="tt_demo",
+        action_type="commit_choice",
+        payload={"choice": "trust", "use_double_stake": False},
+        spectator_note="嘴上喊背叛，暗牌先递信任试水。",
+    )
+    assert sub_alias.inner_thought == "嘴上喊背叛，暗牌先递信任试水。"
+    sub_legacy = ActionSubmission(
+        turn_token="tt_demo",
+        action_type="commit_choice",
+        payload={"choice": "trust", "use_double_stake": False},
+        inner_thought="老客户端兼容字段",
+    )
+    assert sub_legacy.inner_thought == "老客户端兼容字段"
+
+    reg = PluginRegistry()
+    reg.discover()
+    assert "_shared" not in reg.list_game_ids()
+    for gid in reg.list_game_ids():
+        plugin = reg.get(gid)
+        n = plugin.manifest.min_players
+        cfg = plugin.validate_config({}, n)
+        seats = [{"seat_id": f"seat_{i}", "display_name": f"玩家{i}"} for i in range(1, n + 1)]
+        rules = plugin.render_rules_prompt(cfg, seats)
+        assert "临时游戏对局" in rules, f"{gid} rules prompt missing temporary-dialogue notice"
+        assert "严禁修改、新建或删除" in rules, f"{gid} rules prompt missing no-file-modification rule"
+        assert "心理战、动态建模与牌桌表演指南" in rules, f"{gid} rules prompt missing mind-games core"
+        assert "Level-k" in rules and "牌桌角色风格" in rules, f"{gid} rules prompt missing Level-k/persona guidance"
+        assert "spectator_note" in rules, f"{gid} rules prompt should reference spectator_note"
+        assert "inner_thought" not in rules, f"{gid} rules prompt must avoid reasoning-extraction trigger field"
+        assert "绝对诚实" not in rules, f"{gid} rules prompt must avoid reasoning-extraction trigger wording"

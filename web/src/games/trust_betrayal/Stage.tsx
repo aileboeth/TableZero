@@ -11,6 +11,7 @@ import {
   BalanceBoard,
   BalanceScaleGlyph,
   BetrayGlyph,
+  CounterGlyph,
   DoubleChipGlyph,
   InsuranceGlyph,
   LockCardGlyph,
@@ -40,7 +41,6 @@ import {
   fmtDelta,
   fmtSeat,
   getChipsLeft,
-  getPassThreshold,
   getScore,
   readPayoff,
   seatNo,
@@ -86,6 +86,8 @@ function BeatGlyph({ icon, color, size = 24 }: { icon: BeatIcon; color: string; 
   switch (icon) {
     case "trust":
       return <TrustGlyph size={size} color={color} />;
+    case "counter":
+      return <CounterGlyph size={size} color={color} />;
     case "betray":
     case "mutual_betray":
       return <BetrayGlyph size={size} color={color} />;
@@ -281,7 +283,6 @@ export function TrustBetrayalStage(props: StageProps) {
   if (!view) return <div className="empty">等待信任天平就位…</div>;
 
   const stacked = boxW < 760;
-  const threshold = getPassThreshold(view);
   const payoff = readPayoff(view);
   const endMode = String(pb.end_mode ?? "fog_horizon");
   const minRounds = Number(pb.min_rounds ?? 0);
@@ -392,29 +393,6 @@ export function TrustBetrayalStage(props: StageProps) {
           </span>
         ) : null}
 
-        {/* Survival Pass Threshold Pill */}
-        {threshold > 0 && (
-          <span
-            className="mono"
-            style={{
-              height: 22,
-              padding: "0 8px",
-              borderRadius: 999,
-              background: TB_COLORS.amberBg,
-              border: `1px solid ${TB_COLORS.amberBorder}`,
-              color: TB_COLORS.amber,
-              fontSize: 11,
-              fontWeight: 600,
-              display: "inline-flex",
-              alignItems: "center",
-              flex: "none",
-              whiteSpace: "nowrap",
-            }}
-          >
-            及格线 {threshold} 分
-          </span>
-        )}
-
         {/* Signal Noise Indicator (compact) */}
         {enableNoise && boxW >= 860 && (
           <span
@@ -519,7 +497,7 @@ export function TrustBetrayalStage(props: StageProps) {
                   right: 0,
                   top: 32,
                   zIndex: 25,
-                  width: 312,
+                  width: 356,
                   padding: "13px 15px",
                   borderRadius: 14,
                   background: "#FFFFFF",
@@ -536,63 +514,90 @@ export function TrustBetrayalStage(props: StageProps) {
                   </span>
                 </div>
 
-                {/* Payoff Matrix Table */}
+                {/* 3×3 Payoff Matrix Table */}
                 <div
                   style={{
                     borderRadius: 10,
                     border: "1px solid var(--line)",
                     overflow: "hidden",
                     marginBottom: 10,
-                    fontSize: 12,
+                    fontSize: 11.5,
                   }}
                 >
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "1fr 1fr 1fr",
+                      gridTemplateColumns: "68px 1fr 1fr 1fr",
                       background: "var(--bg-1)",
-                      padding: "5px 8px",
+                      padding: "5px 7px",
                       fontWeight: 600,
                       color: "var(--tx-1)",
-                      fontSize: 11,
+                      fontSize: 10.8,
                     }}
                   >
-                    <span>我方 \ 对手</span>
-                    <span style={{ textAlign: "center", color: TB_COLORS.trust }}>对手信任</span>
-                    <span style={{ textAlign: "center", color: TB_COLORS.betray }}>对手背叛</span>
+                    <span>我 \ 对手</span>
+                    <span style={{ textAlign: "center", color: TB_COLORS.trust }}>信任</span>
+                    <span style={{ textAlign: "center", color: TB_COLORS.betray }}>背叛</span>
+                    <span style={{ textAlign: "center", color: TB_COLORS.info }}>反制</span>
                   </div>
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "1fr 1fr 1fr",
-                      padding: "7px 8px",
+                      gridTemplateColumns: "68px 1fr 1fr 1fr",
+                      padding: "6px 7px",
                       borderTop: "1px solid var(--line)",
                       background: "#FFFFFF",
                     }}
                   >
-                    <span style={{ fontWeight: 600, color: TB_COLORS.trust }}>我方信任</span>
+                    <span style={{ fontWeight: 600, color: TB_COLORS.trust }}>信任</span>
                     <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.trust }}>
-                      {fmtDelta(payoff.mutualTrust)} / {fmtDelta(payoff.mutualTrust)}
+                      {fmtDelta(payoff.mutualTrust)}/{fmtDelta(payoff.mutualTrust)}
                     </span>
                     <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.betray }}>
-                      {fmtDelta(payoff.trustLose)} / {fmtDelta(payoff.betrayWin)}
+                      {fmtDelta(payoff.trustLose)}/{fmtDelta(payoff.betrayWin)}
+                    </span>
+                    <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.trust }}>
+                      {fmtDelta(payoff.trustVsCounter)}/{fmtDelta(payoff.counterLose)}
                     </span>
                   </div>
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "1fr 1fr 1fr",
-                      padding: "7px 8px",
+                      gridTemplateColumns: "68px 1fr 1fr 1fr",
+                      padding: "6px 7px",
                       borderTop: "1px solid var(--line)",
                       background: "var(--bg-0)",
                     }}
                   >
-                    <span style={{ fontWeight: 600, color: TB_COLORS.betray }}>我方背叛</span>
-                    <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.betray }}>
-                      {fmtDelta(payoff.betrayWin)} / {fmtDelta(payoff.trustLose)}
+                    <span style={{ fontWeight: 600, color: TB_COLORS.betray }}>背叛</span>
+                    <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.trust }}>
+                      {fmtDelta(payoff.betrayWin)}/{fmtDelta(payoff.trustLose)}
                     </span>
-                    <span className="mono muted" style={{ textAlign: "center", fontWeight: 700 }}>
-                      {fmtDelta(payoff.mutualBetray)} / {fmtDelta(payoff.mutualBetray)}
+                    <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.betray }}>
+                      {fmtDelta(payoff.mutualBetray)}/{fmtDelta(payoff.mutualBetray)}
+                    </span>
+                    <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.betray }}>
+                      {fmtDelta(payoff.betrayCaught)}/{fmtDelta(payoff.counterWin)}
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "68px 1fr 1fr 1fr",
+                      padding: "6px 7px",
+                      borderTop: "1px solid var(--line)",
+                      background: "#FFFFFF",
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, color: TB_COLORS.info }}>反制</span>
+                    <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.betray }}>
+                      {fmtDelta(payoff.counterLose)}/{fmtDelta(payoff.trustVsCounter)}
+                    </span>
+                    <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.info }}>
+                      {fmtDelta(payoff.counterWin)}/{fmtDelta(payoff.betrayCaught)}
+                    </span>
+                    <span className="mono" style={{ textAlign: "center", fontWeight: 700, color: TB_COLORS.betray }}>
+                      {fmtDelta(payoff.mutualCounter)}/{fmtDelta(payoff.mutualCounter)}
                     </span>
                   </div>
                 </div>
@@ -600,10 +605,8 @@ export function TrustBetrayalStage(props: StageProps) {
                 {/* Match Switches */}
                 <div className="col" style={{ gap: 5, fontSize: 11.8 }}>
                   <div className="row between">
-                    <span className="muted">及格生存线</span>
-                    <b className="mono" style={{ color: threshold > 0 ? TB_COLORS.amber : "var(--tx-2)" }}>
-                      {threshold > 0 ? `${threshold} 分（未过线不得胜）` : "未启用"}
-                    </b>
+                    <span className="muted">胜负判定</span>
+                    <b style={{ color: TB_COLORS.clayDeep }}>无及格线 · 允许负分 · 最高分胜</b>
                   </div>
                   <div className="row between">
                     <span className="muted">暗牌前公开谈判</span>
@@ -617,7 +620,7 @@ export function TrustBetrayalStage(props: StageProps) {
                   </div>
                   <div className="row between">
                     <span className="muted">双倍筹码规则</span>
-                    <b style={{ color: TB_COLORS.amber }}>单方 ×2 · 双方叠加 ×4</b>
+                    <b style={{ color: TB_COLORS.amber }}>单方 ×2 · 双方 ×4（正负同倍）</b>
                   </div>
                 </div>
 
@@ -1443,9 +1446,28 @@ function FlippingChoiceCard({
 }) {
   const isTrust = choice === "trust";
   const isBetray = choice === "betray";
-  const accent = isTrust ? TB_COLORS.trust : isBetray ? TB_COLORS.betray : "#6B6A64";
-  const faceBg = isTrust ? TB_COLORS.trustBg : isBetray ? TB_COLORS.betrayBg : "var(--bg-1)";
-  const faceBorder = isTrust ? TB_COLORS.trustBorder : isBetray ? TB_COLORS.betrayBorder : "var(--line-2)";
+  const isCounter = choice === "counter";
+  const accent = isTrust
+    ? TB_COLORS.trust
+    : isBetray
+      ? TB_COLORS.betray
+      : isCounter
+        ? TB_COLORS.info
+        : "#6B6A64";
+  const faceBg = isTrust
+    ? TB_COLORS.trustBg
+    : isBetray
+      ? TB_COLORS.betrayBg
+      : isCounter
+        ? TB_COLORS.infoBg
+        : "var(--bg-1)";
+  const faceBorder = isTrust
+    ? TB_COLORS.trustBorder
+    : isBetray
+      ? TB_COLORS.betrayBorder
+      : isCounter
+        ? TB_COLORS.infoBorder
+        : "var(--line-2)";
   const cardH = compact ? 86 : 114;
 
   return (
@@ -1594,6 +1616,8 @@ function FlippingChoiceCard({
                 <TrustGlyph size={compact ? 18 : 22} color={accent} />
               ) : isBetray ? (
                 <BetrayGlyph size={compact ? 18 : 22} color={accent} />
+              ) : isCounter ? (
+                <CounterGlyph size={compact ? 18 : 22} color={accent} />
               ) : (
                 <LockCardGlyph size={compact ? 16 : 20} color={accent} />
               )}
@@ -1606,7 +1630,7 @@ function FlippingChoiceCard({
                   letterSpacing: "0.08em",
                 }}
               >
-                {isTrust ? "信任" : isBetray ? "背叛" : "迷雾"}
+                {isTrust ? "信任" : isBetray ? "背叛" : isCounter ? "反制" : "迷雾"}
               </span>
             </div>
 
@@ -1745,16 +1769,15 @@ function ActiveSpotlightHero({
   const pb = view.public_board ?? {};
   const phase = String(view.phase_id ?? pb.phase_id ?? "");
   const round = Number(pb.round ?? view.round_no ?? 1) || 1;
-  const threshold = getPassThreshold(view);
 
   // 0. Manually Pinned Seat Spotlight
   if (focusSeat) {
     const s = seatMap.get(focusSeat);
     const score = getScore(view, focusSeat);
     const chips = getChipsLeft(view, focusSeat);
-    const passed = threshold > 0 && score >= threshold;
     const trustCnt = Number(pb.trust_counts?.[focusSeat] ?? 0);
     const betrayCnt = Number(pb.betray_counts?.[focusSeat] ?? 0);
+    const counterCnt = Number(pb.counter_counts?.[focusSeat] ?? 0);
     const prog = progress[focusSeat];
     const lastNeg = [...negotiations].reverse().find((n) => n.seat_id === focusSeat);
     const lastThought = god ? [...thoughts].reverse().find((t) => t.seat_id === focusSeat) : undefined;
@@ -1770,8 +1793,8 @@ function ActiveSpotlightHero({
             <b className="ellipsis" style={{ fontSize: 14 }}>
               {s?.display_name ?? focusSeat}
             </b>
-            <span className={`pill ${passed ? "live" : "info"}`} style={{ height: 20, fontSize: 11 }}>
-              {score} 分{passed ? " · 已过线" : ""}
+            <span className={`pill ${score > 0 ? "live" : score < 0 ? "danger" : "info"}`} style={{ height: 20, fontSize: 11 }}>
+              {score} 分
             </span>
           </div>
           <button
@@ -1796,7 +1819,8 @@ function ActiveSpotlightHero({
         <div className="row wrap muted mono" style={{ gap: 10, fontSize: 11.5 }}>
           <span>
             累计 <b style={{ color: TB_COLORS.trust }}>信任 {trustCnt}</b> ·{" "}
-            <b style={{ color: TB_COLORS.betray }}>背叛 {betrayCnt}</b>
+            <b style={{ color: TB_COLORS.betray }}>背叛 {betrayCnt}</b> ·{" "}
+            <b style={{ color: TB_COLORS.info }}>反制 {counterCnt}</b>
           </span>
           <span>剩余 ×2 筹码：{chips} 枚</span>
         </div>
@@ -1845,7 +1869,7 @@ function ActiveSpotlightHero({
             <TrophyGlyph size={17} color={winners.length > 0 ? TB_COLORS.clay : TB_COLORS.betray} />
             <span className="serif" style={{ fontSize: 17, fontWeight: 600 }}>
               {winners.length === 0
-                ? "无人过线 · 全员淘汰"
+                ? "平局收场"
                 : winners.length === 1
                   ? `${seatShortName(seats, winners[0])} 胜出`
                   : `并列胜出（${winners.length}人）`}
@@ -1866,7 +1890,6 @@ function ActiveSpotlightHero({
           {ranked.map((s) => {
             const sc = getScore(view, s.seat_id);
             const win = winners.includes(s.seat_id);
-            const passed = threshold > 0 && sc >= threshold;
             return (
               <div
                 key={s.seat_id}
@@ -1876,13 +1899,19 @@ function ActiveSpotlightHero({
                   padding: "3px 9px 3px 4px",
                   borderRadius: 999,
                   background: win ? TB_COLORS.clayBg : "#FFFFFF",
-                  border: `1px solid ${win ? TB_COLORS.clay : passed ? TB_COLORS.trustBorder : "var(--line)"}`,
+                  border: `1px solid ${win ? TB_COLORS.clay : "var(--line)"}`,
                   fontSize: 11.5,
                 }}
               >
                 <Avatar name={s.display_name} color={s.avatar_color} size="sm" />
                 <b>{s.display_name}</b>
-                <span className="mono" style={{ fontWeight: 700, color: passed ? TB_COLORS.trust : "var(--tx-1)" }}>
+                <span
+                  className="mono"
+                  style={{
+                    fontWeight: 700,
+                    color: sc > 0 ? TB_COLORS.trust : sc < 0 ? TB_COLORS.betray : "var(--tx-1)",
+                  }}
+                >
                   {sc}分
                 </span>
                 {win && <span style={{ color: TB_COLORS.clayDeep, fontWeight: 700 }}>胜</span>}
@@ -1970,13 +1999,11 @@ function ActiveSpotlightHero({
                   borderRadius: 10,
                   background: "#FFFFFF",
                   border: `1px solid ${
-                    godChoice === "trust"
-                      ? TB_COLORS.trustBorder
-                      : godChoice === "betray"
-                        ? TB_COLORS.betrayBorder
-                        : isLocked
-                          ? "var(--line-2)"
-                          : "var(--line)"
+                    godChoice
+                      ? CHOICE_META[godChoice]?.border ?? "var(--line-2)"
+                      : isLocked
+                        ? "var(--line-2)"
+                        : "var(--line)"
                   }`,
                 }}
               >
@@ -1994,14 +2021,20 @@ function ActiveSpotlightHero({
                       gap: 3,
                       padding: "1px 7px",
                       borderRadius: 6,
-                      background: godChoice === "trust" ? TB_COLORS.trustBg : TB_COLORS.betrayBg,
-                      color: godChoice === "trust" ? TB_COLORS.trust : TB_COLORS.betray,
+                      background: CHOICE_META[godChoice]?.bg ?? "var(--bg-1)",
+                      color: CHOICE_META[godChoice]?.color ?? "var(--tx-1)",
                       fontSize: 11,
                       fontWeight: 700,
                       flex: "none",
                     }}
                   >
-                    {godChoice === "trust" ? <TrustGlyph size={11} /> : <BetrayGlyph size={11} />}
+                    {godChoice === "trust" ? (
+                      <TrustGlyph size={11} />
+                    ) : godChoice === "counter" ? (
+                      <CounterGlyph size={11} />
+                    ) : (
+                      <BetrayGlyph size={11} />
+                    )}
                     <span>{CHOICE_META[godChoice]?.zh ?? godChoice}</span>
                     {godDouble && <span style={{ color: TB_COLORS.amber }}>×2</span>}
                   </span>
@@ -2456,11 +2489,12 @@ function RevealHistoryLedger({
                   declared &&
                   declared !== "undecided" &&
                   actualForCheck &&
-                  (actualForCheck === "trust" || actualForCheck === "betray") &&
+                  (actualForCheck === "trust" || actualForCheck === "betray" || actualForCheck === "counter") &&
                   declared !== actualForCheck;
 
                 const isTrust = !pr.fogged && eff === "trust";
                 const isBetray = !pr.fogged && eff === "betray";
+                const isCounter = !pr.fogged && eff === "counter";
 
                 return (
                   <div className="row between" style={{ gap: 6, fontSize: 12 }}>
@@ -2476,16 +2510,40 @@ function RevealHistoryLedger({
                           gap: 3,
                           padding: "1px 6px",
                           borderRadius: 6,
-                          background: isTrust ? TB_COLORS.trustBg : isBetray ? TB_COLORS.betrayBg : "var(--bg-1)",
+                          background: isTrust
+                            ? TB_COLORS.trustBg
+                            : isBetray
+                              ? TB_COLORS.betrayBg
+                              : isCounter
+                                ? TB_COLORS.infoBg
+                                : "var(--bg-1)",
                           border: `1px solid ${
-                            isTrust ? TB_COLORS.trustBorder : isBetray ? TB_COLORS.betrayBorder : "var(--line-2)"
+                            isTrust
+                              ? TB_COLORS.trustBorder
+                              : isBetray
+                                ? TB_COLORS.betrayBorder
+                                : isCounter
+                                  ? TB_COLORS.infoBorder
+                                  : "var(--line-2)"
                           }`,
-                          color: isTrust ? TB_COLORS.trust : isBetray ? TB_COLORS.betray : "var(--tx-2)",
+                          color: isTrust
+                            ? TB_COLORS.trust
+                            : isBetray
+                              ? TB_COLORS.betray
+                              : isCounter
+                                ? TB_COLORS.info
+                                : "var(--tx-2)",
                           fontSize: 11,
                           fontWeight: 700,
                         }}
                       >
-                        {isTrust ? <TrustGlyph size={11} /> : isBetray ? <BetrayGlyph size={11} /> : null}
+                        {isTrust ? (
+                          <TrustGlyph size={11} />
+                        ) : isBetray ? (
+                          <BetrayGlyph size={11} />
+                        ) : isCounter ? (
+                          <CounterGlyph size={11} />
+                        ) : null}
                         <span>{pr.fogged ? "迷雾" : CHOICE_META[eff]?.zh ?? eff}</span>
                       </span>
 
@@ -2646,7 +2704,6 @@ function AfterPartyGrid({
 }) {
   const pb = view.public_board ?? {};
   const winners: string[] = Array.isArray(pb.outcome?.winner_seats) ? pb.outcome.winner_seats : [];
-  const threshold = getPassThreshold(view);
   const speaking = useSpeakingSeat();
   const writing = view.phase_id === "post_game_chat";
 
@@ -2656,7 +2713,6 @@ function AfterPartyGrid({
         const c = comments.find((x) => x.seat_id === s.seat_id);
         const sc = typeof c?.score === "number" ? c.score : getScore(view, s.seat_id);
         const win = winners.includes(s.seat_id);
-        const passed = threshold > 0 && sc >= threshold;
         const planned =
           pending?.[s.seat_id]?.action_type === "post_game_comment"
             ? String(pending[s.seat_id]?.payload?.comment ?? "")
@@ -2681,7 +2737,14 @@ function AfterPartyGrid({
                 <b className="ellipsis" style={{ fontSize: 12.5 }}>
                   {s.display_name}
                 </b>
-                <span className="mono" style={{ fontSize: 11.5, fontWeight: 700, color: passed ? TB_COLORS.trust : "var(--tx-1)" }}>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    color: sc > 0 ? TB_COLORS.trust : sc < 0 ? TB_COLORS.betray : "var(--tx-1)",
+                  }}
+                >
                   {sc}分
                 </span>
                 <span className="grow" />
@@ -2736,6 +2799,8 @@ function IntentPill({ intent }: { intent: string }) {
         <TrustGlyph size={11} color={m.color} />
       ) : intent === "betray" ? (
         <BetrayGlyph size={11} color={m.color} />
+      ) : intent === "counter" ? (
+        <CounterGlyph size={11} color={m.color} />
       ) : null}
       <span>{label}</span>
     </span>

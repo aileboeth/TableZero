@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 
 
 def utc_now() -> datetime:
@@ -295,7 +295,17 @@ class ActionSubmission(BaseModel):
     action_type: str
     payload: dict[str, Any] = Field(default_factory=dict)
     inner_thought: str | None = None
+    spectator_note: str | None = Field(
+        default=None,
+        description="Optional in-character tabletop broadcast line shown only to spectators (alias for inner_thought).",
+    )
     mental_model: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _sync_spectator_note(self) -> ActionSubmission:
+        if not (self.inner_thought or "").strip() and (self.spectator_note or "").strip():
+            self.inner_thought = self.spectator_note
+        return self
 
 
 class ActionEnvelope(BaseModel):
@@ -431,7 +441,7 @@ class TurnPacket(BaseModel):
     view: ViewProjection
     legal_actions: list[ActionSpec] = Field(default_factory=list)
     deadline_at: datetime | None = None
-    require_inner_thought: bool = True
+    require_inner_thought: bool = False
     private_role_card: str | None = None
     role_brief_seq: int | None = None
 

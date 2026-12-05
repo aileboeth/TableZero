@@ -2627,7 +2627,7 @@ class MatchActor:
             view=self._render_seat_view_locked(seat_id),
             legal_actions=legal_actions,
             deadline_at=phase.deadline_at if phase else None,
-            require_inner_thought=True,
+            require_inner_thought=False,
             private_role_card=private_role_card,
             role_brief_seq=seat.role_brief_seq if include_role_card else None,
         )

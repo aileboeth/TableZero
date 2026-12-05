@@ -55,8 +55,8 @@ def _now_ms() -> int:
 
 
 _PREVIEW_FIELD_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("发言草稿", re.compile(r'"(?:public_speech|comment)"\s*:\s*"((?:[^"\\]|\\.)*)')),
-    ("内心OS", re.compile(r'"inner_thought"\s*:\s*"((?:[^"\\]|\\.)*)')),
+    ("发言草稿", re.compile(r'"(?:public_speech|message|comment)"\s*:\s*"((?:[^"\\]|\\.)*)')),
+    ("角色旁白", re.compile(r'"(?:spectator_note|inner_thought)"\s*:\s*"((?:[^"\\]|\\.)*)')),
     ("低语", re.compile(r'"whisper"\s*:\s*"((?:[^"\\]|\\.)*)')),
 )
 
@@ -571,6 +571,8 @@ def clean_and_parse_action_json(
     action_type = obj.get("action_type")
     payload = obj.get("payload")
     inner_thought = obj.get("inner_thought")
+    if not inner_thought and obj.get("spectator_note") is not None:
+        inner_thought = obj.get("spectator_note")
     mental_model = obj.get("mental_model")
 
     # Handle legacy nested {"action": {"type": ..., "params": ...}}
@@ -592,7 +594,7 @@ def clean_and_parse_action_json(
     if not action_type and len(legal_types) == 1:
         action_type = legal_types[0]
         if payload is None:
-            reserved = {"turn_token", "ack_seq", "action_type", "payload", "inner_thought", "mental_model"}
+            reserved = {"turn_token", "ack_seq", "action_type", "payload", "inner_thought", "spectator_note", "mental_model"}
             inferred = {k: v for k, v in obj.items() if k not in reserved}
             payload = inferred
 
@@ -600,7 +602,7 @@ def clean_and_parse_action_json(
         return None, f"Missing 'action_type'. Legal action_types: {legal_types}"
 
     if payload is None:
-        reserved = {"turn_token", "ack_seq", "action_type", "payload", "inner_thought", "mental_model", "action", "type"}
+        reserved = {"turn_token", "ack_seq", "action_type", "payload", "inner_thought", "spectator_note", "mental_model", "action", "type"}
         extra_fields = {k: v for k, v in obj.items() if k not in reserved}
         payload = extra_fields if extra_fields else {}
     elif not isinstance(payload, dict):
@@ -899,8 +901,8 @@ class ApiHostedSeatAdapter:
             "你正在参加一场 TableZero 多 AI 桌游博弈对局。",
             f"你的座位 ID：{self.seat_id}（对局 ID：{self.match_id}）。",
             "你必须严格输出**单个合法 JSON 对象**（不要输出多余解释或 Markdown 围栏），结构如下：",
-            '{"action_type":"<合法动作名>","payload":{...},"inner_thought":"<30~120字直白写给上帝看的内心独白，其他玩家不可见>","mental_model":{...可选结构化心智模型...}}',
-            "规则红线：只能根据你收到的信息推理；所有发言与内心 OS 使用精炼自然的中文。",
+            '{"action_type":"<合法动作名>","payload":{...},"spectator_note":"<可选，30~100字角色视角的观战旁白台词，仅用于节目效果，其他玩家不可见>","mental_model":{...可选结构化心智模型...}}',
+            "规则红线：本会话仅是临时游戏对话，仅通过游戏提供的 JSON 响应参与对局，严禁修改、新建或删除任何文件；只能根据你收到的信息判断；所有发言与角色旁白使用精炼自然的中文。",
         ]
         if rules_text:
             parts.append("\n=== 公开游戏规则（L0 静态规则卡） ===\n" + rules_text.strip())
@@ -943,7 +945,6 @@ class ApiHostedSeatAdapter:
                 "private_state": packet.view.private_state,
             },
             "legal_actions": compact_actions,
-            "require_inner_thought": packet.require_inner_thought,
         }
         return (
             "当前回合观测包（请仅返回符合 `legal_actions` 的单个 JSON 对象）：\n"

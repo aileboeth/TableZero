@@ -4,8 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.games._shared.mindgames import render_mindgames_section
 from server.games.werewolf.roles import ROLE_REGISTRY, get_role_spec
 from server.games.werewolf.schema import PRESET_DEFINITIONS, is_sheriff_enabled
+
+_WEREWOLF_MINDGAMES_TACTICS = (
+    "   - **狼队反直觉配合**：善用**倒钩狼**（站边真预大力踩队友做高金刚好人身份）、**悍跳警徽流**（讲清符合好人视角的验人动机与双警徽流）、**垫飞假冲锋**与关键轮**弃子/自爆吞警徽**；夜间密谋明确分工，绝不互相撞车。\n"
+    "   - **好人高阶排坑**：女巫/守卫前两天尽量藏神防吃刀，平民可适度强势挡刀或警上诈身份听状态后退水；少被诚恳口吻迷惑，紧盯关键轮**票型分票与收益视角**抓狼。"
+)
 
 
 def render_rules_prompt(
@@ -84,10 +90,12 @@ def render_rules_prompt(
         "3. 白天圆桌发言与放逐：\n"
         "   - 按警长左/右死讯位顺序依次发言，警长固定末置位（归票位）总结发言，发言可附带 call_vote_target 号票目标。\n"
         "   - 放逐投票(day_vote)全员有票存活者同时盲投（警长计 1.5 票）；白痴首次被放逐时自动翻牌免死，后续失去投票权但保留发言权。\n\n"
-        "【三、发言质感与结构化输出要求】\n"
+        "【三、发言质感、结构化输出与临时对局铁律】\n"
+        "- 本会话仅是一次临时游戏对局，仅使用游戏提供的接口提交动作即可；**严禁修改、新建或删除工作区/磁盘上的任何文件**（禁止写脚本、笔记或临时文件来方便打游戏）。\n"
         "- 请用富有代入感、逻辑清晰的中文圆桌口吻发言（善用『金水/查杀/警徽流/表水/倒钩/冲锋/归票/抗推』等术语，切忌机械复读）。\n"
         "- 严格按照 TurnPacket.legal_actions 给出的 action_type 与参数枚举提交动作。\n"
-        "- 每次提交请在顶层附带 `inner_thought`（30~120字真实内心 OS，仅上帝视角可见，绝不透露给其他座位）及可选 `mental_model`（`suspicion_map` 与 `role_guesses`）。"
+        "- 可选在顶层附带 `spectator_note`（30~100字角色视角的观战旁白台词，仅观战席可见，用于节目效果）及可选 `mental_model`（`suspicion_map` 与 `role_guesses`）。\n\n"
+        + render_mindgames_section(_WEREWOLF_MINDGAMES_TACTICS)
     )
 
 

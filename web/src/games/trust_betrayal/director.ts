@@ -24,7 +24,7 @@ export const PACE_OPTIONS: readonly PaceOption[] = [
   { value: "off", label: "跳过幕间", short: "跳过", mult: 0 },
 ] as const;
 
-export type BeatIcon = "cards" | "trust" | "betray" | "mutual_betray" | "siren" | "god_card" | "trophy";
+export type BeatIcon = "cards" | "trust" | "betray" | "counter" | "mutual_betray" | "siren" | "god_card" | "trophy";
 
 export type BeatTone = "trust" | "betray" | "amber" | "clay" | "vio" | "info";
 
@@ -212,6 +212,8 @@ function buildRoundRevealBeat(
     const bTrust = pr.effective_b === "trust";
     const aBetray = pr.effective_a === "betray";
     const bBetray = pr.effective_b === "betray";
+    const aCounter = pr.effective_a === "counter";
+    const bCounter = pr.effective_b === "counter";
 
     if (aTrust && bTrust) {
       const sameDelta = dA === dB;
@@ -236,6 +238,30 @@ function buildRoundRevealBeat(
       };
     }
 
+    if ((aCounter && bBetray) || (bCounter && aBetray)) {
+      const counterName = aCounter ? nameA : nameB;
+      const betrayerName = aCounter ? nameB : nameA;
+      const counterDelta = aCounter ? dA : dB;
+      const betrayerDelta = aCounter ? dB : dA;
+      return {
+        id: nextId(),
+        kind: "round_reveal",
+        kicker: `第 ${evRound} 轮 · 同步开牌${multTag}`,
+        title: `${counterName} 精准反制了 ${betrayerName}`,
+        subtitle: `${counterName} ${fmtDelta(counterDelta)} 分 · ${betrayerName} ${fmtDelta(betrayerDelta)} 分`,
+        icon: "counter",
+        tone: "info",
+        durationMs: 4200,
+        sfx: "slash",
+        tts: `第 ${evRound} 轮开牌！${counterName}精准反制抓住了${betrayerName}的背叛，${counterName}${deltaTts(counterDelta)}，${betrayerName}${deltaTts(betrayerDelta)}！`,
+        focusSeats,
+        round: evRound,
+        revealPairs: pairs,
+        byeSeat,
+        byeDelta,
+      };
+    }
+
     if ((aBetray && bTrust) || (bBetray && aTrust)) {
       const betrayerName = aBetray ? nameA : nameB;
       const victimName = aBetray ? nameB : nameA;
@@ -252,6 +278,53 @@ function buildRoundRevealBeat(
         durationMs: 4200,
         sfx: "slash",
         tts: `第 ${evRound} 轮开牌！${betrayerName}背叛了${victimName}，${betrayerName}${deltaTts(betrayerDelta)}，${victimName}${deltaTts(victimDelta)}！`,
+        focusSeats,
+        round: evRound,
+        revealPairs: pairs,
+        byeSeat,
+        byeDelta,
+      };
+    }
+
+    if ((aTrust && bCounter) || (bTrust && aCounter)) {
+      const trustName = aTrust ? nameA : nameB;
+      const counterName = aTrust ? nameB : nameA;
+      const trustDelta = aTrust ? dA : dB;
+      const counterDelta = aTrust ? dB : dA;
+      return {
+        id: nextId(),
+        kind: "round_reveal",
+        kicker: `第 ${evRound} 轮 · 同步开牌${multTag}`,
+        title: `${trustName} 诚意反吃 ${counterName}`,
+        subtitle: `${trustName} ${fmtDelta(trustDelta)} 分 · ${counterName} ${fmtDelta(counterDelta)} 分`,
+        icon: "trust",
+        tone: "trust",
+        durationMs: 4200,
+        sfx: "chord",
+        tts: `第 ${evRound} 轮开牌！${trustName}以诚意信任反吃了${counterName}的多疑反制，${trustName}${deltaTts(trustDelta)}，${counterName}${deltaTts(counterDelta)}！`,
+        focusSeats,
+        round: evRound,
+        revealPairs: pairs,
+        byeSeat,
+        byeDelta,
+      };
+    }
+
+    if (aCounter && bCounter) {
+      const sameDelta = dA === dB;
+      return {
+        id: nextId(),
+        kind: "round_reveal",
+        kicker: `第 ${evRound} 轮 · 同步开牌${multTag}`,
+        title: "双方互防 · 反制扑空",
+        subtitle: `${nameA} ${fmtDelta(dA)} 分 · ${nameB} ${fmtDelta(dB)} 分`,
+        icon: "counter",
+        tone: "amber",
+        durationMs: 4200,
+        sfx: "powerDown",
+        tts: sameDelta
+          ? `第 ${evRound} 轮开牌！双方同时出反制扑空，均${deltaTts(dA)}。`
+          : `第 ${evRound} 轮开牌！双方同时出反制扑空，${nameA}${deltaTts(dA)}，${nameB}${deltaTts(dB)}。`,
         focusSeats,
         round: evRound,
         revealPairs: pairs,
@@ -305,30 +378,52 @@ function buildRoundRevealBeat(
   }
   let mutualTrust = 0;
   let unilateral = 0;
+  let counterKill = 0;
+  let trustOverCounter = 0;
   let mutualBetray = 0;
+  let mutualCounter = 0;
   for (const pr of pairs) {
-    if (pr.effective_a === "trust" && pr.effective_b === "trust") mutualTrust += 1;
-    else if (pr.effective_a === "betray" && pr.effective_b === "betray") mutualBetray += 1;
-    else if (
-      (pr.effective_a === "betray" && pr.effective_b === "trust") ||
-      (pr.effective_a === "trust" && pr.effective_b === "betray")
-    ) {
-      unilateral += 1;
-    }
+    const a = pr.effective_a;
+    const b = pr.effective_b;
+    if (a === "trust" && b === "trust") mutualTrust += 1;
+    else if (a === "betray" && b === "betray") mutualBetray += 1;
+    else if (a === "counter" && b === "counter") mutualCounter += 1;
+    else if ((a === "counter" && b === "betray") || (a === "betray" && b === "counter")) counterKill += 1;
+    else if ((a === "trust" && b === "counter") || (a === "counter" && b === "trust")) trustOverCounter += 1;
+    else if ((a === "betray" && b === "trust") || (a === "trust" && b === "betray")) unilateral += 1;
   }
 
   const parts: string[] = [];
-  if (mutualTrust > 0) parts.push(`互信 ${mutualTrust} 桌`);
+  if (counterKill > 0) parts.push(`反制反杀 ${counterKill} 桌`);
   if (unilateral > 0) parts.push(`单方背叛 ${unilateral} 桌`);
-  if (mutualBetray > 0) parts.push(`互相背叛 ${mutualBetray} 桌`);
+  if (trustOverCounter > 0) parts.push(`信任反吃 ${trustOverCounter} 桌`);
+  if (mutualTrust > 0) parts.push(`互信 ${mutualTrust} 桌`);
+  if (mutualBetray > 0) parts.push(`互背 ${mutualBetray} 桌`);
+  if (mutualCounter > 0) parts.push(`互防扑空 ${mutualCounter} 桌`);
   const summary = parts.length > 0 ? parts.join(" · ") : `共 ${pairs.length} 桌结算完成`;
 
   const sfx: SfxName =
-    unilateral > 0 ? "slash" : mutualTrust > 0 && mutualBetray === 0 ? "chord" : "powerDown";
+    counterKill > 0 || unilateral > 0
+      ? "slash"
+      : mutualTrust + trustOverCounter > 0 && mutualBetray + mutualCounter === 0
+        ? "chord"
+        : "powerDown";
   const tone: BeatTone =
-    unilateral > 0 ? "betray" : mutualTrust > 0 && mutualBetray === 0 ? "trust" : "amber";
+    counterKill > 0
+      ? "info"
+      : unilateral > 0
+        ? "betray"
+        : mutualTrust + trustOverCounter > 0 && mutualBetray + mutualCounter === 0
+          ? "trust"
+          : "amber";
   const icon: BeatIcon =
-    unilateral > 0 ? "betray" : mutualTrust > 0 && mutualBetray === 0 ? "trust" : "mutual_betray";
+    counterKill > 0
+      ? "counter"
+      : unilateral > 0
+        ? "betray"
+        : mutualTrust + trustOverCounter > 0 && mutualBetray + mutualCounter === 0
+          ? "trust"
+          : "mutual_betray";
 
   return {
     id: nextId(),
@@ -363,8 +458,8 @@ function buildOutcomeBeat(
   let title = "终局裁定";
   let tone: BeatTone = "clay";
   if (winners.length === 0) {
-    title = "无人过线 · 全员淘汰";
-    tone = "betray";
+    title = "平局收场";
+    tone = "info";
   } else if (winners.length === 1) {
     title = `${winnerNames[0]} 赢得对局`;
     tone = "clay";
@@ -529,7 +624,7 @@ export function useTrustBetrayalDirector({
             kicker: `第 ${evRound} 轮 · 迷雾散尽`,
             title: "终局警报 · 最后一轮",
             subtitle: String(
-              p.message ?? ev.summary_text ?? "本轮为最终回合，暗牌结算后将立即判定胜负与及格生存线",
+              p.message ?? ev.summary_text ?? "本轮为最终回合，暗牌结算后将立即按最高分判定胜负",
             ),
             icon: "siren",
             tone: "amber",
@@ -551,7 +646,7 @@ export function useTrustBetrayalDirector({
               kicker: `第 ${evRound} 轮 · 终局警报`,
               title: "终局警报 · 最后一轮",
               subtitle: String(
-                ev.summary_text ?? "本轮即为最终决胜轮，暗牌结算后将立即判定胜负与及格生存线",
+                ev.summary_text ?? "本轮即为最终决胜轮，暗牌结算后将立即按最高分判定胜负",
               ),
               icon: "siren",
               tone: "amber",
@@ -641,7 +736,7 @@ export function useTrustBetrayalDirector({
         id: nextId(),
         seatId: null,
         label: `第 ${round} 轮 · 全员同步暗牌`,
-        detail: "双方同时锁定信任或背叛",
+        detail: "全员同时锁定信任 / 背叛 / 反制",
         tone: "amber",
       };
     }

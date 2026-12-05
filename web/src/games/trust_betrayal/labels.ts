@@ -4,11 +4,11 @@ import type { BotArchetypeOption, EventCue, SeatTag } from "../../shell/stage/re
 export const GAME_ID = "trust_betrayal";
 
 export const TB_BOT_ARCHETYPES: readonly BotArchetypeOption[] = [
-  { id: "tit_for_tat", label: "一报还一报", hint: "开局信任，复刻对手上轮动作，收官可能背刺" },
-  { id: "generous_tft", label: "宽容信约派", hint: "容忍偶发单次背叛（噪声友好），优先合作过及格线" },
-  { id: "opportunist", label: "诈术机会主义者", hint: "谈判示好建立信任，看准连信或收官双倍背刺收割" },
-  { id: "grim_trigger", label: "冷酷扳机", hint: "忠诚合作，但一旦遭背叛便持续强硬报复" },
-  { id: "high_roller", label: "高倍博弈手", hint: "高频押注双倍筹码，制造强心理压迫" },
+  { id: "tit_for_tat", label: "一报还一报", hint: "开局信任，遇对手背叛先出反制设伏，灵活切换收官" },
+  { id: "generous_tft", label: "宽容信约派", hint: "容忍偶发背叛（噪声友好），善用信任反吃多疑反制" },
+  { id: "opportunist", label: "诈术机会主义者", hint: "谈判放烟雾弹，抓准时机双倍背刺或预判反制反杀" },
+  { id: "grim_trigger", label: "冷酷扳机", hint: "初局守信，一旦遭背叛即切换高频反制与强硬施压" },
+  { id: "high_roller", label: "高倍博弈手", hint: "高频押注双倍筹码，放大三元读心博弈心理压迫" },
 ] as const;
 
 /** Warm Ivory Editorial palette tokens for Trust & Betrayal. */
@@ -60,19 +60,28 @@ export const CHOICE_META: Record<string, ChoiceMeta> = {
     bg: TB_COLORS.betrayBg,
     border: TB_COLORS.betrayBorder,
   },
-  undecided: {
-    zh: "暂不表态",
-    short: "观",
+  counter: {
+    zh: "反制",
+    short: "反",
     tone: "info",
     color: TB_COLORS.info,
     bg: TB_COLORS.infoBg,
     border: TB_COLORS.infoBorder,
+  },
+  undecided: {
+    zh: "暂不表态",
+    short: "观",
+    tone: "muted",
+    color: "#6B6A64",
+    bg: "#F3F2EC",
+    border: "#D8D5C9",
   },
 };
 
 export const INTENT_ZH: Record<string, string> = {
   trust: "声明信任",
   betray: "警告背叛",
+  counter: "警告反制",
   undecided: "暂不表态",
 };
 
@@ -119,6 +128,7 @@ export const LABELS = {
   enums: {
     trust: "信任",
     betray: "背叛",
+    counter: "反制",
     undecided: "暂不表态",
     fog_horizon: "迷雾终局",
     fixed: "固定回合",
@@ -129,36 +139,32 @@ export const LABELS = {
 
 export const TB_GLOSSARY: readonly { term: string; desc: string }[] = [
   {
-    term: "囚徒困境",
-    desc: "单回合内背叛占优（+20 胜过 +10，0 胜过 -10），但双方都背叛反而双输（0/0），低于长期互信（+10/+10）。",
+    term: "三元克制闭环",
+    desc: "背叛克信任（+20/-10）→ 反制克背叛（+15/-15）→ 信任克反制（+15/-15），全向对称 30 分差；互信共赢 +10/+10，互背或双反制均各扣 -5/-5。",
   },
   {
-    term: "及格生存线",
-    desc: "终局必须达到的最低总分门槛。纯靠互相背叛拿 0 分无法过线，倒逼玩家在贪婪与合作之间寻找平衡。",
+    term: "反制 / 识破",
+    desc: "专门抓捕背叛的防御反杀牌：押中对手背叛净追 30 分差（+15/-15），但若对手出信任则会因多疑惨亏 30 分差（-15/+15）。",
+  },
+  {
+    term: "无及格线 · 可负分",
+    desc: "没有及格线门槛，积分可跌入负值；终局分数最高者直接获胜（同分并列共享胜利），领先后也绝不能靠无脑连背锁死胜局。",
   },
   {
     term: "迷雾终局",
-    desc: "到达最少轮数后每轮都有概率触发终局，避免玩家算死「最后一轮必背叛」的逆向归纳崩盘。",
+    desc: "到达最少轮数后每轮都有概率触发终局，避免玩家算死最后一轮的逆向归纳。",
   },
   {
     term: "双倍筹码",
-    desc: "每名玩家持有有限枚 ×2 筹码；单方押注则本桌盈亏 ×2，双方同时押注叠加至 ×4，一轮即可改写胜负。",
+    desc: "每名玩家持有有限枚 ×2 筹码；单方押注本桌盈亏 ×2，双方同时押注叠加至 ×4（遇高倍轮可达 ×8），负分同样放大！",
   },
   {
     term: "信号噪声",
-    desc: "开启后每次落子都有一定概率发生「误触翻转」（本想信任却发出背叛，或反之），考验宽容度与试错修复能力。",
-  },
-  {
-    term: "一报还一报",
-    desc: "Tit-for-Tat：首轮释放善意选择信任，此后复刻对手上一轮动作；清晰、善良、可报复且懂得原谅。",
-  },
-  {
-    term: "冷酷扳机",
-    desc: "Grim Trigger：初始保持合作，一旦遭遇对手一次背叛便永久反击不再原谅；在噪声局极易引发连锁双输。",
+    desc: "开启后落子有一定概率意外翻转（信任↔背叛、反制→信任），仅当事人私密知晓，考验宽容度与心理辨伪。",
   },
   {
     term: "廉价谈判",
-    desc: "Cheap Talk：暗牌前的公开发言与口头声明不具强制约束力——可以建立默契，也可以嘴上表忠心、手里磨刀子。",
+    desc: "Cheap Talk：暗牌前的公开发言与口头声明不具强制约束力——可真诚结盟，也可假意亮刀诱出反制、自己反手出信任白赚。",
   },
 ];
 
@@ -167,13 +173,23 @@ export interface PayoffValues {
   betrayWin: number;
   trustLose: number;
   mutualBetray: number;
+  counterWin: number;
+  betrayCaught: number;
+  counterLose: number;
+  trustVsCounter: number;
+  mutualCounter: number;
 }
 
 export const DEFAULT_PAYOFF: PayoffValues = {
   mutualTrust: 10,
   betrayWin: 20,
   trustLose: -10,
-  mutualBetray: 0,
+  mutualBetray: -5,
+  counterWin: 15,
+  betrayCaught: -15,
+  counterLose: -15,
+  trustVsCounter: 15,
+  mutualCounter: -5,
 };
 
 export function readPayoff(view: ViewProjection | null): PayoffValues {
@@ -183,6 +199,11 @@ export function readPayoff(view: ViewProjection | null): PayoffValues {
     const bt = pm.BT ?? pm.betray_trust ?? pm.temptation ?? pm["betray,trust"];
     const tb = pm.TB ?? pm.trust_betray ?? pm.sucker ?? pm["trust,betray"];
     const bb = pm.BB ?? pm.betray_betray ?? pm.mutual_betray ?? pm["betray,betray"];
+    const cb = pm.CB ?? pm.counter_betray ?? pm["counter,betray"];
+    const bc = pm.BC ?? pm.betray_counter ?? pm["betray,counter"];
+    const ct = pm.CT ?? pm.counter_trust ?? pm["counter,trust"];
+    const tc = pm.TC ?? pm.trust_counter ?? pm["trust,counter"];
+    const cc = pm.CC ?? pm.counter_counter ?? pm["counter,counter"];
     const readFirst = (v: unknown, fallback: number) => {
       if (typeof v === "number" && Number.isFinite(v)) return v;
       if (Array.isArray(v) && typeof v[0] === "number") return v[0];
@@ -193,6 +214,11 @@ export function readPayoff(view: ViewProjection | null): PayoffValues {
       betrayWin: readFirst(bt, DEFAULT_PAYOFF.betrayWin),
       trustLose: readFirst(tb, DEFAULT_PAYOFF.trustLose),
       mutualBetray: readFirst(bb, DEFAULT_PAYOFF.mutualBetray),
+      counterWin: readFirst(cb, DEFAULT_PAYOFF.counterWin),
+      betrayCaught: readFirst(bc, DEFAULT_PAYOFF.betrayCaught),
+      counterLose: readFirst(ct, DEFAULT_PAYOFF.counterLose),
+      trustVsCounter: readFirst(tc, DEFAULT_PAYOFF.trustVsCounter),
+      mutualCounter: readFirst(cc, DEFAULT_PAYOFF.mutualCounter),
     };
   }
   return DEFAULT_PAYOFF;
@@ -241,11 +267,6 @@ export function getChipsLeft(view: ViewProjection | null, sid: string): number {
   return 0;
 }
 
-export function getPassThreshold(view: ViewProjection | null): number {
-  const n = Number(view?.public_board?.pass_threshold ?? 0);
-  return Number.isFinite(n) && n > 0 ? n : 0;
-}
-
 export function fmtDelta(n: number): string {
   if (!Number.isFinite(n) || n === 0) return "0";
   return n > 0 ? `+${n}` : `${n}`;
@@ -272,18 +293,17 @@ export function seatTags(view: ViewProjection | null, sid: string, _viewer: stri
   const pb = view.public_board ?? {};
   const out: SeatTag[] = [];
   const score = getScore(view, sid);
-  const threshold = getPassThreshold(view);
-  const passed = threshold > 0 && score >= threshold;
   const chips = getChipsLeft(view, sid);
   const phase = String(view.phase_id ?? pb.phase_id ?? "");
+  const winners: string[] = Array.isArray(pb.outcome?.winner_seats) ? pb.outcome.winner_seats : [];
 
   out.push({
     label: `${score} 分`,
-    tone: passed ? "live" : score < 0 ? "danger" : "info",
+    tone: score > 0 ? "live" : score < 0 ? "danger" : "info",
   });
 
-  if (passed) {
-    out.push({ label: "已过线", tone: "live" });
+  if (winners.includes(sid)) {
+    out.push({ label: "胜出", tone: "live" });
   }
 
   if (chips > 0) {
@@ -307,8 +327,9 @@ export function seatMeta(view: ViewProjection | null, sid: string, _viewer: stri
 
   const trustCnt = Number(pb.trust_counts?.[sid] ?? 0);
   const betrayCnt = Number(pb.betray_counts?.[sid] ?? 0);
+  const counterCnt = Number(pb.counter_counts?.[sid] ?? 0);
   const chips = getChipsLeft(view, sid);
-  out.push(`信 ${trustCnt} · 背 ${betrayCnt} · 筹码 ${chips}`);
+  out.push(`信 ${trustCnt} · 背 ${betrayCnt} · 反 ${counterCnt} · 筹码 ${chips}`);
 
   const streak = Number(pb.trust_streaks?.[sid] ?? 0);
   if (streak >= 2) {
@@ -328,11 +349,18 @@ export function eventStyle(e: DomainEvent): { icon?: string; tone?: SeatTag["ton
       const intent = String(p.declared_intent ?? "");
       if (intent === "trust") return { tone: "live" };
       if (intent === "betray") return { tone: "danger" };
-      return { tone: "info" };
+      if (intent === "counter") return { tone: "info" };
+      return { tone: "muted" };
     }
     case "tb.round_resolved": {
       const pairs: any[] = Array.isArray(p.pairs) ? p.pairs : [];
       if (pairs.length === 0) return { tone: "info" };
+      const hasCounterKill = pairs.some(
+        (pr) =>
+          (pr.effective_a === "counter" && pr.effective_b === "betray") ||
+          (pr.effective_a === "betray" && pr.effective_b === "counter"),
+      );
+      if (hasCounterKill) return { tone: "info" };
       const hasUnilateral = pairs.some(
         (pr) =>
           (pr.effective_a === "betray" && pr.effective_b === "trust") ||

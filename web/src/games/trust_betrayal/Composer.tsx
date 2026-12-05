@@ -7,6 +7,7 @@ import { Avatar } from "../../shell/ui/kit";
 import { Btn, Segmented, Toggle, spring } from "../../shell/ui/motion";
 import {
   BetrayGlyph,
+  CounterGlyph,
   DoubleChipGlyph,
   NegotiateGlyph,
   SignalNoiseGlyph,
@@ -14,13 +15,13 @@ import {
 } from "./BalanceBoard";
 import {
   ACTION_ZH,
+  CHOICE_META,
   INTENT_ZH,
   LABELS,
   TB_COLORS,
   findOpponentOf,
   fmtDelta,
   getChipsLeft,
-  getPassThreshold,
   getScore,
   readPayoff,
   seatShortName,
@@ -146,7 +147,7 @@ function OpponentContextStrip({
   const myScore = getScore(view, selfSeatId);
   const oppScore = oppId ? getScore(view, oppId) : null;
   const myChips = getChipsLeft(view, selfSeatId);
-  const threshold = getPassThreshold(view);
+  const scoreDiff = oppScore !== null ? myScore - oppScore : null;
 
   return (
     <div
@@ -174,8 +175,10 @@ function OpponentContextStrip({
       </div>
       <div className="row mono" style={{ gap: 8, fontSize: 11.5 }}>
         <span>
-          我方 <b>{myScore} 分</b>
-          {threshold > 0 ? <span className="muted"> / 线 {threshold}</span> : null}
+          我方 <b style={{ color: myScore < 0 ? TB_COLORS.betray : "var(--tx-0)" }}>{myScore} 分</b>
+          {scoreDiff !== null && scoreDiff !== 0 ? (
+            <span className="muted"> ({fmtDelta(scoreDiff)})</span>
+          ) : null}
         </span>
         <span style={{ color: myChips > 0 ? TB_COLORS.amber : "var(--tx-3)", fontWeight: 600 }}>
           筹码 ×{myChips}
@@ -196,13 +199,13 @@ function NegotiateSpeakForm({
   error,
   onSubmit,
 }: ComposerProps & { spec: ActionSpec }) {
-  const max = maxLenOf(spec, "message", 280);
+  const max = maxLenOf(spec, "message", 240);
   const [message, setMessage] = useState("");
-  const [intent, setIntent] = useState<"trust" | "betray" | "undecided">("trust");
+  const [intent, setIntent] = useState<"trust" | "betray" | "counter" | "undecided">("trust");
   const [thought, setThought] = useState("");
 
   const intentOptions: Array<{
-    value: "trust" | "betray" | "undecided";
+    value: "trust" | "betray" | "counter" | "undecided";
     label: string;
     sub: string;
     color: string;
@@ -222,20 +225,29 @@ function NegotiateSpeakForm({
     {
       value: "betray",
       label: "警告背叛",
-      sub: "亮刀施压威慑",
+      sub: "亮刀施压或诱出反制",
       color: TB_COLORS.betray,
       bg: TB_COLORS.betrayBg,
       border: TB_COLORS.betrayBorder,
       icon: <BetrayGlyph size={14} color={TB_COLORS.betray} />,
     },
     {
-      value: "undecided",
-      label: "暂不表态",
-      sub: "保留悬念观望",
+      value: "counter",
+      label: "警告反制",
+      sub: "放话设伏抓捕背刺",
       color: TB_COLORS.info,
       bg: TB_COLORS.infoBg,
       border: TB_COLORS.infoBorder,
-      icon: <NegotiateGlyph size={14} color={TB_COLORS.info} />,
+      icon: <CounterGlyph size={14} color={TB_COLORS.info} />,
+    },
+    {
+      value: "undecided",
+      label: "暂不表态",
+      sub: "保留悬念观望",
+      color: CHOICE_META.undecided.color,
+      bg: CHOICE_META.undecided.bg,
+      border: CHOICE_META.undecided.border,
+      icon: <NegotiateGlyph size={14} color={CHOICE_META.undecided.color} />,
     },
   ];
 
@@ -255,19 +267,19 @@ function NegotiateSpeakForm({
           maxLength={max}
           value={message}
           onChange={(e) => setMessage(e.target.value)}
-          placeholder="示好合作、试探底线、或立下威慑条款……嘴上怎么说与稍后怎么出牌可以一致，也可以相反。"
+          placeholder="示好合作、放话设伏反制、或故意虚晃一枪诱对手出反制……嘴上怎么说与稍后出牌可同可异。"
         />
         <div className="counter num">
           {message.length}/{max}
         </div>
       </div>
 
-      {/* 3 Clean Intent Declaration Chips */}
+      {/* 4 Clean Intent Declaration Chips (2×2 Grid) */}
       <div className="field">
         <div className="field-label">
           口头声明姿态 <span className="hint">随发言同步亮给对手</span>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
           {intentOptions.map((opt) => {
             const on = intent === opt.value;
             return (
@@ -343,7 +355,7 @@ function CommitChoiceForm({
     Array.isArray(pb.active_effects) &&
     pb.active_effects.some((ef: any) => ef?.effect_id === "high_stakes_round");
 
-  const [choice, setChoice] = useState<"trust" | "betray" | null>(null);
+  const [choice, setChoice] = useState<"trust" | "betray" | "counter" | null>(null);
   const [useDouble, setUseDouble] = useState(false);
   const [thought, setThought] = useState("");
 
@@ -356,9 +368,29 @@ function CommitChoiceForm({
   const oppName = oppId ? seatShortName(seats, oppId) : "对手";
 
   const previewIfOppTrust =
-    choice === "trust" ? payoff.mutualTrust * mult : choice === "betray" ? payoff.betrayWin * mult : null;
+    choice === "trust"
+      ? payoff.mutualTrust * mult
+      : choice === "betray"
+        ? payoff.betrayWin * mult
+        : choice === "counter"
+          ? payoff.counterLose * mult
+          : null;
   const previewIfOppBetray =
-    choice === "trust" ? payoff.trustLose * mult : choice === "betray" ? payoff.mutualBetray * mult : null;
+    choice === "trust"
+      ? payoff.trustLose * mult
+      : choice === "betray"
+        ? payoff.mutualBetray * mult
+        : choice === "counter"
+          ? payoff.counterWin * mult
+          : null;
+  const previewIfOppCounter =
+    choice === "trust"
+      ? payoff.trustVsCounter * mult
+      : choice === "betray"
+        ? payoff.betrayCaught * mult
+        : choice === "counter"
+          ? payoff.mutualCounter * mult
+          : null;
 
   const ready = choice !== null && (!requireThought || Boolean(thought.trim()));
 
@@ -366,8 +398,8 @@ function CommitChoiceForm({
     <div className="col" style={{ gap: 13 }}>
       <OpponentContextStrip view={view} seats={seats} selfSeatId={selfSeatId} />
 
-      {/* Two Tactile Opposing Choice Cards */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+      {/* Three Tactile Triangular Mind-Game Choice Cards */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))", gap: 9 }}>
         {/* Trust Card */}
         <motion.button
           type="button"
@@ -375,7 +407,7 @@ function CommitChoiceForm({
           whileTap={{ scale: 0.97 }}
           transition={spring.snappy}
           style={{
-            padding: "14px 13px",
+            padding: "12px 11px",
             borderRadius: 14,
             textAlign: "left",
             cursor: "pointer",
@@ -384,23 +416,24 @@ function CommitChoiceForm({
           }}
         >
           <div className="row between" style={{ marginBottom: 6 }}>
-            <div className="row" style={{ gap: 6 }}>
-              <TrustGlyph size={18} color={TB_COLORS.trust} />
-              <span className="serif" style={{ fontSize: 16, fontWeight: 700, color: TB_COLORS.trust }}>
+            <div className="row" style={{ gap: 5 }}>
+              <TrustGlyph size={17} color={TB_COLORS.trust} />
+              <span className="serif" style={{ fontSize: 15.5, fontWeight: 700, color: TB_COLORS.trust }}>
                 信任
               </span>
             </div>
-            <span className="mono" style={{ fontSize: 11, fontWeight: 600, color: TB_COLORS.trust }}>
+            <span className="mono" style={{ fontSize: 10.5, fontWeight: 600, color: TB_COLORS.trust }}>
               ×{mult}
             </span>
           </div>
-          <div className="mono" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--tx-0)" }}>
+          <div className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: "var(--tx-0)", lineHeight: 1.55 }}>
             互信 <span style={{ color: TB_COLORS.trust }}>{fmtDelta(payoff.mutualTrust * mult)}</span>
-            {" / "}
-            被背叛 <span style={{ color: TB_COLORS.betray }}>{fmtDelta(payoff.trustLose * mult)}</span>
+            {" · "}反吃 <span style={{ color: TB_COLORS.trust }}>{fmtDelta(payoff.trustVsCounter * mult)}</span>
+            <br />
+            遭背 <span style={{ color: TB_COLORS.betray }}>{fmtDelta(payoff.trustLose * mult)}</span>
           </div>
-          <div className="muted" style={{ fontSize: 11.2, marginTop: 4, lineHeight: 1.5 }}>
-            释放合作信号，稳定积累总分冲击及格生存线；若对手偷袭将蒙受重创。
+          <div className="muted" style={{ fontSize: 10.8, marginTop: 4, lineHeight: 1.48 }}>
+            互信共赢且克制多疑反制；但会被背叛偷袭重创。
           </div>
         </motion.button>
 
@@ -411,7 +444,7 @@ function CommitChoiceForm({
           whileTap={{ scale: 0.97 }}
           transition={spring.snappy}
           style={{
-            padding: "14px 13px",
+            padding: "12px 11px",
             borderRadius: 14,
             textAlign: "left",
             cursor: "pointer",
@@ -420,23 +453,61 @@ function CommitChoiceForm({
           }}
         >
           <div className="row between" style={{ marginBottom: 6 }}>
-            <div className="row" style={{ gap: 6 }}>
-              <BetrayGlyph size={18} color={TB_COLORS.betray} />
-              <span className="serif" style={{ fontSize: 16, fontWeight: 700, color: TB_COLORS.betray }}>
+            <div className="row" style={{ gap: 5 }}>
+              <BetrayGlyph size={17} color={TB_COLORS.betray} />
+              <span className="serif" style={{ fontSize: 15.5, fontWeight: 700, color: TB_COLORS.betray }}>
                 背叛
               </span>
             </div>
-            <span className="mono" style={{ fontSize: 11, fontWeight: 600, color: TB_COLORS.betray }}>
+            <span className="mono" style={{ fontSize: 10.5, fontWeight: 600, color: TB_COLORS.betray }}>
               ×{mult}
             </span>
           </div>
-          <div className="mono" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--tx-0)" }}>
-            单背 <span style={{ color: TB_COLORS.betray }}>{fmtDelta(payoff.betrayWin * mult)}</span>
-            {" / "}
-            互背 <span className="muted">{fmtDelta(payoff.mutualBetray * mult)}</span>
+          <div className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: "var(--tx-0)", lineHeight: 1.55 }}>
+            偷袭 <span style={{ color: TB_COLORS.trust }}>{fmtDelta(payoff.betrayWin * mult)}</span>
+            {" · "}互背 <span style={{ color: TB_COLORS.betray }}>{fmtDelta(payoff.mutualBetray * mult)}</span>
+            <br />
+            被反 <span style={{ color: TB_COLORS.betray }}>{fmtDelta(payoff.betrayCaught * mult)}</span>
           </div>
-          <div className="muted" style={{ fontSize: 11.2, marginTop: 4, lineHeight: 1.5 }}>
-            单方收割暴利并防备对手偷袭；但若陷入长期互背，双方均得 0 分难以过线。
+          <div className="muted" style={{ fontSize: 10.8, marginTop: 4, lineHeight: 1.48 }}>
+            单方偷袭收割暴利；但互背各扣分，撞上反制惨遭反杀。
+          </div>
+        </motion.button>
+
+        {/* Counter Card */}
+        <motion.button
+          type="button"
+          onClick={() => setChoice("counter")}
+          whileTap={{ scale: 0.97 }}
+          transition={spring.snappy}
+          style={{
+            padding: "12px 11px",
+            borderRadius: 14,
+            textAlign: "left",
+            cursor: "pointer",
+            border: `1.5px solid ${choice === "counter" ? TB_COLORS.info : "var(--line-2)"}`,
+            background: choice === "counter" ? TB_COLORS.infoBg : "#FFFFFF",
+          }}
+        >
+          <div className="row between" style={{ marginBottom: 6 }}>
+            <div className="row" style={{ gap: 5 }}>
+              <CounterGlyph size={17} color={TB_COLORS.info} />
+              <span className="serif" style={{ fontSize: 15.5, fontWeight: 700, color: TB_COLORS.info }}>
+                反制
+              </span>
+            </div>
+            <span className="mono" style={{ fontSize: 10.5, fontWeight: 600, color: TB_COLORS.info }}>
+              ×{mult}
+            </span>
+          </div>
+          <div className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: "var(--tx-0)", lineHeight: 1.55 }}>
+            抓背 <span style={{ color: TB_COLORS.trust }}>{fmtDelta(payoff.counterWin * mult)}</span>
+            {" · "}互防 <span style={{ color: TB_COLORS.betray }}>{fmtDelta(payoff.mutualCounter * mult)}</span>
+            <br />
+            误信 <span style={{ color: TB_COLORS.betray }}>{fmtDelta(payoff.counterLose * mult)}</span>
+          </div>
+          <div className="muted" style={{ fontSize: 10.8, marginTop: 4, lineHeight: 1.48 }}>
+            精准识破背叛反追 30 分差；但错判对手信任会反吃亏。
           </div>
         </motion.button>
       </div>
@@ -476,7 +547,7 @@ function CommitChoiceForm({
               </span>
             </div>
             <span className="muted" style={{ fontSize: 11.2 }}>
-              本轮盈亏翻倍；若 {oppName} 也同时押注，倍率将叠加至 ×{hasHighStakes ? 8 : 4}！
+              本轮正负盈亏同步翻倍；若 {oppName} 也同时押注，倍率将叠加至 ×{hasHighStakes ? 8 : 4}！
             </span>
           </div>
         </div>
@@ -487,7 +558,7 @@ function CommitChoiceForm({
       </div>
 
       {/* Live Payoff Preview Box under Selected Stake */}
-      {choice && previewIfOppTrust !== null && previewIfOppBetray !== null && (
+      {choice && previewIfOppTrust !== null && previewIfOppBetray !== null && previewIfOppCounter !== null && (
         <div
           style={{
             padding: "9px 12px",
@@ -499,7 +570,7 @@ function CommitChoiceForm({
         >
           <div className="row between" style={{ marginBottom: 5 }}>
             <span className="muted" style={{ fontWeight: 600 }}>
-              当前出牌收益预览（{choice === "trust" ? "信任" : "背叛"}
+              当前出牌收益预览（{CHOICE_META[choice]?.zh ?? choice}
               {useDouble ? " + 双倍筹码" : ""}
               {hasHighStakes ? " · 高倍轮 ×2" : ""}）
             </span>
@@ -507,55 +578,41 @@ function CommitChoiceForm({
               若对手亦押 ×2 则括号内 ×{mult * 2}
             </span>
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <div
-              className="row between"
-              style={{
-                padding: "5px 9px",
-                borderRadius: 8,
-                background: "var(--bg-0)",
-                border: "1px solid var(--line)",
-              }}
-            >
-              <span className="dim">若 {oppName} 信任</span>
-              <span
-                className="mono"
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
+            {[
+              { label: `若 ${oppName} 信任`, val: previewIfOppTrust },
+              { label: `若 ${oppName} 背叛`, val: previewIfOppBetray },
+              { label: `若 ${oppName} 反制`, val: previewIfOppCounter },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="col"
                 style={{
-                  fontWeight: 700,
-                  color: previewIfOppTrust > 0 ? TB_COLORS.trust : "var(--tx-1)",
+                  gap: 2,
+                  padding: "5px 8px",
+                  borderRadius: 8,
+                  background: "var(--bg-0)",
+                  border: "1px solid var(--line)",
                 }}
               >
-                {fmtDelta(previewIfOppTrust)}
-                <span className="muted" style={{ fontWeight: 500, fontSize: 11 }}>
-                  {" "}
-                  ({fmtDelta(previewIfOppTrust * 2)})
+                <span className="dim ellipsis" style={{ fontSize: 11 }}>
+                  {item.label}
                 </span>
-              </span>
-            </div>
-            <div
-              className="row between"
-              style={{
-                padding: "5px 9px",
-                borderRadius: 8,
-                background: "var(--bg-0)",
-                border: "1px solid var(--line)",
-              }}
-            >
-              <span className="dim">若 {oppName} 背叛</span>
-              <span
-                className="mono"
-                style={{
-                  fontWeight: 700,
-                  color: previewIfOppBetray < 0 ? TB_COLORS.betray : "var(--tx-2)",
-                }}
-              >
-                {fmtDelta(previewIfOppBetray)}
-                <span className="muted" style={{ fontWeight: 500, fontSize: 11 }}>
-                  {" "}
-                  ({fmtDelta(previewIfOppBetray * 2)})
+                <span
+                  className="mono"
+                  style={{
+                    fontWeight: 700,
+                    color: item.val > 0 ? TB_COLORS.trust : item.val < 0 ? TB_COLORS.betray : "var(--tx-2)",
+                  }}
+                >
+                  {fmtDelta(item.val)}
+                  <span className="muted" style={{ fontWeight: 500, fontSize: 10.5 }}>
+                    {" "}
+                    ({fmtDelta(item.val * 2)})
+                  </span>
                 </span>
-              </span>
-            </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -575,7 +632,7 @@ function CommitChoiceForm({
         >
           <SignalNoiseGlyph size={14} />
           <span>
-            信号噪声已开启：每次暗牌落子有 <b>{Math.round(noiseProb * 100)}%</b> 概率发生误触翻转。
+            信号噪声已开启：每次暗牌落子有 <b>{Math.round(noiseProb * 100)}%</b> 概率意外翻转（信任↔背叛、反制→信任）。
           </span>
         </div>
       )}
@@ -602,8 +659,8 @@ function CommitChoiceForm({
         {submitting
           ? "锁定中…"
           : !choice
-            ? "请选择信任或背叛"
-            : `确认锁定暗牌：${choice === "trust" ? "信任" : "背叛"}${useDouble ? " (押 ×2)" : ""}`}
+            ? "请选择信任、背叛或反制"
+            : `确认锁定暗牌：${CHOICE_META[choice]?.zh ?? choice}${useDouble ? " (押 ×2)" : ""}`}
       </Btn>
     </div>
   );
@@ -618,10 +675,9 @@ function PostGameCommentForm({
   error,
   onSubmit,
 }: ComposerProps & { spec: ActionSpec }) {
-  const max = maxLenOf(spec, "comment", 260);
+  const max = maxLenOf(spec, "comment", 280);
   const [comment, setComment] = useState("");
   const myScore = getScore(view, selfSeatId);
-  const threshold = getPassThreshold(view);
 
   return (
     <div className="col" style={{ gap: 13 }}>
@@ -638,7 +694,13 @@ function PostGameCommentForm({
         <span className="serif" style={{ fontWeight: 600 }}>
           赛后茶话会 · 终局复盘吐槽
         </span>
-        <span className="mono" style={{ fontWeight: 700, color: threshold > 0 && myScore >= threshold ? TB_COLORS.trust : "var(--tx-0)" }}>
+        <span
+          className="mono"
+          style={{
+            fontWeight: 700,
+            color: myScore > 0 ? TB_COLORS.trust : myScore < 0 ? TB_COLORS.betray : "var(--tx-0)",
+          }}
+        >
           最终得分 {myScore} 分
         </span>
       </div>

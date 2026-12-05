@@ -42,16 +42,16 @@ function BalanceScaleEmblem({ size = 240 }: { size?: number }) {
         strokeDasharray="4 4"
       />
 
-      {/* Horizontal Dashed Survival Threshold Reference */}
+      {/* Subtle Zero Baseline Reference */}
       <line
         x1="48"
         y1="112"
         x2={EMBLEM_W - 48}
         y2="112"
-        stroke={TB_COLORS.amber}
-        strokeWidth="1.2"
-        strokeDasharray="5 4"
-        opacity="0.55"
+        stroke="#D8D5C9"
+        strokeWidth="1.1"
+        strokeDasharray="4 4"
+        opacity="0.7"
       />
 
       {/* Central Fulcrum Base & Pillar */}
@@ -166,6 +166,6 @@ export const trustBetrayalStage: StagePlugin = {
   botArchetypes: TB_BOT_ARCHETYPES,
   labels: LABELS,
   accent: TB_COLORS.clay,
-  tagline: "先谈判再暗牌 · 互信 +10 · 背叛 +20/-10 · 及格线破死局。嘴上表忠心，心里磨刀子。",
+  tagline: "先谈判再暗牌 · 信任 / 背叛 / 反制三元读心 · 可负分高分胜。嘴上表忠心，心里磨刀子。",
   Emblem: BalanceScaleEmblem,
 };

@@ -102,9 +102,13 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                     "default": {},
                     "description": "Action parameters matching ActionSpec.params_schema",
                 },
+                "spectator_note": {
+                    "type": "string",
+                    "description": "Optional brief in-character tabletop broadcast commentary shown only to spectators (not a request for model reasoning)",
+                },
                 "inner_thought": {
                     "type": "string",
-                    "description": "Private inner monologue (visible only to God spectator & replay)",
+                    "description": "Legacy alias for spectator_note (optional in-character spectator commentary)",
                 },
                 "mental_model": {
                     "type": "object",
@@ -223,6 +227,8 @@ class ArenaMcpBridge:
             }
             if args.get("ack_seq") is not None:
                 submission["ack_seq"] = int(args["ack_seq"])
+            if args.get("spectator_note") is not None:
+                submission["spectator_note"] = str(args["spectator_note"])
             if args.get("inner_thought") is not None:
                 submission["inner_thought"] = str(args["inner_thought"])
             if args.get("mental_model") is not None:

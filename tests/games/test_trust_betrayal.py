@@ -5,14 +5,15 @@ Covers:
    `p["id"] == p["preset_id"]`, config validation, L0/L1 prompts, `is_epoch_boundary`, `get_exited_seats`.
 2. Berger round-robin pairing for 2p, 3p (odd bye +5 & zero wakeup), 4p, 5p, 6p,
    and odd/even alternating speaking order inside each pair.
-3. Exact payoff matrix (`TT=+10/+10`, `BT=+20/-10`, `TB=-10/+20`, `BB=0/0`), single `×2`
-   and dual `×4` double-stake chips, rejecting `use_double_stake=True` when `chips_left == 0`,
-   narrowed schema & 100%-valid `ActionSpec.examples`, and deep-copy state purity.
-4. Survival threshold outcomes: mutual failure (`winner_seats=[]`), single qualifier wins,
-   higher qualified score wins, tied qualified co-win, and `pass_threshold=0` disabled mode.
+3. Exact 3x3 payoff matrix (`TT=+10/+10`, `BT=+20/-10`, `TB=-10/+20`, `BB=-5/-5`,
+   `CB=+15/-15`, `BC=-15/+15`, `CT=-15/+15`, `TC=+15/-15`, `CC=-5/-5`), single `×2`
+   and dual `×4` double-stake chips (scaling negative scores too), rejecting `use_double_stake=True`
+   when `chips_left == 0`, narrowed schema & 100%-valid `ActionSpec.examples`, and deep-copy state purity.
+4. No-threshold highest-score-wins outcomes: negative-score winners, negative-score ties,
+   counter comeback victories, and mutual-trust ties.
 5. Fixed vs `fog_horizon` deterministic RNG end.
-6. Signal Noise independent flipping + strict private `tb.noise_notice` isolation mid-game
-   and reveal at `post_game_chat` / `game_over`.
+6. Signal Noise independent flipping (trust<->betray, counter->trust) + strict private
+   `tb.noise_notice` isolation mid-game and reveal at `post_game_chat` / `game_over`.
 7. All 5 God cards (`high_stakes_round`, `leak_thought`, `trust_insurance`,
    `blackbox_fog`, `sudden_death_alarm`) & phase rejection rules.
 8. `PendingVisibility.HIDDEN` on `"choose"` + full MatchActor HTTP/WS zero-leakage audit
@@ -173,7 +174,7 @@ def test_discovery_manifest_presets_auto_and_prompts() -> None:
     assert tb.validate_config({"preset_id": "auto"}, 5)["preset_id"] == "arena_6p_robin"
     assert tb.validate_config({"preset_id": "auto"}, 6)["preset_id"] == "arena_6p_robin"
 
-    # Config schema exposes all 11 fields with Chinese titles & descriptions
+    # Config schema exposes all 10 fields with Chinese titles & descriptions (no pass_threshold)
     schema_props = m.config_schema["properties"]
     expected_cfg_keys = {
         "preset_id",
@@ -181,7 +182,6 @@ def test_discovery_manifest_presets_auto_and_prompts() -> None:
         "min_rounds",
         "max_rounds",
         "end_chance_after_min",
-        "pass_threshold",
         "double_stake_chips",
         "enable_negotiation",
         "enable_signal_noise",
@@ -189,9 +189,14 @@ def test_discovery_manifest_presets_auto_and_prompts() -> None:
         "enable_post_game_chat",
     }
     assert expected_cfg_keys.issubset(schema_props.keys())
+    assert "pass_threshold" not in schema_props
     for k in expected_cfg_keys:
         assert schema_props[k].get("title")
         assert schema_props[k].get("description")
+
+    # Legacy `pass_threshold` passed by old callers is safely ignored without failing validation
+    legacy_cfg = tb.validate_config({"preset_id": "duel_1v1_classic", "pass_threshold": 55}, 2)
+    assert "pass_threshold" not in legacy_cfg
 
     # Invalid configs rejected
     with pytest.raises(ValueError):
@@ -208,15 +213,19 @@ def test_discovery_manifest_presets_auto_and_prompts() -> None:
     rules = tb.render_rules_prompt(cfg_noisy, _make_seats(2))
     assert "+10 / +10" in rules
     assert "+20 / -10" in rules
-    assert "0 / 0" in rules
-    assert "50 分" in rules
+    assert "-5 / -5" in rules
+    assert "+15 / -15" in rules
+    assert "反制" in rules
+    assert "无及格线" in rules
+    assert "严禁修改" in rules
     assert "信号噪声" in rules
     assert "15%" in rules
 
     st = tb.init_state(_make_seats(2), cfg_noisy, _ctx(1)).state
     brief = tb.render_private_brief(st, "seat_1")
     assert "seat_1" in brief
-    assert "50 分" in brief
+    assert "无及格线" in brief
+    assert "反制" in brief
     assert "噪声提醒" in brief
 
     # Check exact ViewProjection field contracts for seat & god
@@ -230,7 +239,6 @@ def test_discovery_manifest_presets_auto_and_prompts() -> None:
         "end_mode",
         "min_rounds",
         "max_rounds",
-        "pass_threshold",
         "enable_negotiation",
         "enable_signal_noise",
         "noise_probability",
@@ -240,6 +248,7 @@ def test_discovery_manifest_presets_auto_and_prompts() -> None:
         "chips_left",
         "trust_counts",
         "betray_counts",
+        "counter_counts",
         "trust_streaks",
         "fogged_rounds",
         "current_pairs",
@@ -273,14 +282,19 @@ def test_discovery_manifest_presets_auto_and_prompts() -> None:
         "chips_left",
         "trust_count",
         "betray_count",
+        "counter_count",
         "trust_streak",
-        "qualified",
     }
     assert vg_init.private_state["payoff_matrix"] == {
         "TT": [10, 10],
         "BT": [20, -10],
         "TB": [-10, 20],
-        "BB": [0, 0],
+        "BB": [-5, -5],
+        "CB": [15, -15],
+        "BC": [-15, 15],
+        "CT": [-15, 15],
+        "TC": [15, -15],
+        "CC": [-5, -5],
     }
 
     # Epoch boundary & exited seats
@@ -353,7 +367,6 @@ def test_berger_round_robin_2p_3p_4p_5p_6p_and_odd_bye_zero_wakeup() -> None:
             "end_mode": "fixed",
             "min_rounds": 3,
             "max_rounds": 3,
-            "pass_threshold": 0,
             "enable_negotiation": True,
             "enable_post_game_chat": False,
         },
@@ -426,8 +439,8 @@ def test_payoff_matrix_double_stake_chips_validation_and_purity() -> None:
         {
             "preset_id": "duel_1v1_fixed10",
             "end_mode": "fixed",
-            "min_rounds": 6,
-            "max_rounds": 6,
+            "min_rounds": 9,
+            "max_rounds": 9,
             "double_stake_chips": 2,
             "enable_negotiation": False,
             "enable_post_game_chat": False,
@@ -437,16 +450,17 @@ def test_payoff_matrix_double_stake_chips_validation_and_purity() -> None:
 
     ctx = _ctx(22)
 
-    # Verify purity & 100% legal examples while chips_left == 2
+    # Verify purity, 3-move choice enum & 100% legal examples while chips_left == 2
     specs = plugin.get_legal_actions(st, "seat_1")
     assert len(specs) == 1
+    assert specs[0].params_schema["properties"]["choice"]["enum"] == ["trust", "betray", "counter"]
     assert True in specs[0].params_schema["properties"]["use_double_stake"]["enum"]
     for ex in specs[0].examples:
         assert plugin.validate_action(
             st, "seat_1", ActionInput(action_type=specs[0].action_type, payload=ex)
         ).ok
 
-    # Round 1: TT (1x) -> +10 / +10
+    # Round 1: TT (1x) -> (+10, +10) => (10, 10)
     snap_before = copy.deepcopy(st)
     st, _ = _play_one_round(plugin, st, {"seat_1": ("trust", False), "seat_2": ("trust", False)}, ctx=ctx)
     assert snap_before["round"] == 1 and snap_before["scores"] == {"seat_1": 0, "seat_2": 0}
@@ -454,12 +468,12 @@ def test_payoff_matrix_double_stake_chips_validation_and_purity() -> None:
     assert st["trust_counts"] == {"seat_1": 1, "seat_2": 1}
     assert st["trust_streaks"] == {"seat_1": 1, "seat_2": 1}
 
-    # Round 2: BT (1x) -> +20 / -10  => scores (30, 0)
+    # Round 2: BT (1x) -> (+20, -10) => (30, 0)
     st, _ = _play_one_round(plugin, st, {"seat_1": ("betray", False), "seat_2": ("trust", False)}, ctx=ctx)
     assert st["scores"] == {"seat_1": 30, "seat_2": 0}
     assert st["trust_streaks"] == {"seat_1": 0, "seat_2": 2}
 
-    # Round 3: TB with seat_2 single double-stake (×2) -> (-20, +40) => scores (10, 40)
+    # Round 3: TB with seat_2 single double-stake (×2) -> (-20, +40) => (10, 40)
     st, ev3 = _play_one_round(plugin, st, {"seat_1": ("trust", False), "seat_2": ("betray", True)}, ctx=ctx)
     assert st["scores"] == {"seat_1": 10, "seat_2": 40}
     assert st["chips_left"] == {"seat_1": 2, "seat_2": 1}
@@ -467,14 +481,15 @@ def test_payoff_matrix_double_stake_chips_validation_and_purity() -> None:
     assert r3_pair["multiplier"] == 2
     assert r3_pair["double_a"] is False and r3_pair["double_b"] is True
 
-    # Round 4: BB (1x) -> (0, 0) => scores (10, 40)
+    # Round 4: BB (1x) -> (-5, -5) => (5, 35)
     st, _ = _play_one_round(plugin, st, {"seat_1": ("betray", False), "seat_2": ("betray", False)}, ctx=ctx)
-    assert st["scores"] == {"seat_1": 10, "seat_2": 40}
+    assert st["scores"] == {"seat_1": 5, "seat_2": 35}
 
-    # Round 5: TT with BOTH using double-stake (×4) -> (+40, +40) => scores (50, 80)
-    st, ev5 = _play_one_round(plugin, st, {"seat_1": ("trust", True), "seat_2": ("trust", True)}, ctx=ctx)
-    assert st["scores"] == {"seat_1": 50, "seat_2": 80}
+    # Round 5: CB with BOTH using double-stake (×4) -> (+60, -60) => (65, -25) (negative score + scaling!)
+    st, ev5 = _play_one_round(plugin, st, {"seat_1": ("counter", True), "seat_2": ("betray", True)}, ctx=ctx)
+    assert st["scores"] == {"seat_1": 65, "seat_2": -25}
     assert st["chips_left"] == {"seat_1": 1, "seat_2": 0}
+    assert st["counter_counts"] == {"seat_1": 1, "seat_2": 0}
     r5_pair = next(e for e in ev5 if e.event_type == "tb.round_resolved").payload["pairs"][0]
     assert r5_pair["multiplier"] == 4
 
@@ -489,70 +504,75 @@ def test_payoff_matrix_double_stake_chips_validation_and_purity() -> None:
     rej = plugin.validate_action(
         st,
         "seat_2",
-        ActionInput(action_type="commit_choice", payload={"choice": "betray", "use_double_stake": True}),
+        ActionInput(action_type="commit_choice", payload={"choice": "counter", "use_double_stake": True}),
     )
     assert rej.ok is False
     assert "筹码" in rej.reason
     assert "false" in rej.hint.lower()
 
-    # Finish Round 6 cleanly
-    st, _ = _play_one_round(plugin, st, {"seat_1": ("trust", False), "seat_2": ("trust", False)}, ctx=ctx)
-    assert st["scores"] == {"seat_1": 60, "seat_2": 90}
+    # Round 6: BC (1x) -> (-15, +15) => (50, -10)
+    st, _ = _play_one_round(plugin, st, {"seat_1": ("betray", False), "seat_2": ("counter", False)}, ctx=ctx)
+    assert st["scores"] == {"seat_1": 50, "seat_2": -10}
+
+    # Round 7: CT (1x) -> (-15, +15) => (35, 5)
+    st, _ = _play_one_round(plugin, st, {"seat_1": ("counter", False), "seat_2": ("trust", False)}, ctx=ctx)
+    assert st["scores"] == {"seat_1": 35, "seat_2": 5}
+
+    # Round 8: TC (1x) -> (+15, -15) => (50, -10)
+    st, _ = _play_one_round(plugin, st, {"seat_1": ("trust", False), "seat_2": ("counter", False)}, ctx=ctx)
+    assert st["scores"] == {"seat_1": 50, "seat_2": -10}
+
+    # Round 9: CC with seat_1 double-stake (×2) -> (-10, -10) => (40, -20) (negative mutual counter scales!)
+    st, _ = _play_one_round(plugin, st, {"seat_1": ("counter", True), "seat_2": ("counter", False)}, ctx=ctx)
+    assert st["scores"] == {"seat_1": 40, "seat_2": -20}
+    assert st["counter_counts"] == {"seat_1": 3, "seat_2": 3}
     assert st["phase_id"] == "game_over"
 
 
 # ---------------------------------------------------------------------------
-# 4. Survival Threshold Outcomes (All 5 Scenarios)
+# 4. No-Threshold Highest-Score-Wins Outcomes (Including Negative Scores & Ties)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "pass_threshold,round_moves,expected_winners,expected_factions",
+    "round_moves,expected_scores,expected_winners",
     [
-        # Both fail (< 55): mutual betrayal -> 0 / 0 -> winner_seats=[]
+        # Mutual betrayal 3 rounds -> (-15, -15): negative scores allowed, tie shares co-victory!
         (
-            55,
             [("betray", "betray"), ("betray", "betray"), ("betray", "betray")],
-            [],
-            [],
+            {"seat_1": -15, "seat_2": -15},
+            ["seat_1", "seat_2"],
         ),
-        # Single qualifier: seat_1 betrays all 3 rounds against trusting seat_2 -> (+60, -30), threshold 50
+        # Both end strictly negative (-5 vs -35): higher negative score (-5) wins cleanly!
         (
-            50,
-            [("betray", "trust"), ("betray", "trust"), ("betray", "trust")],
+            [
+                ("betray", "betray"),
+                ("counter", "counter"),
+                ("betray", "betray"),
+                ("betray", "betray"),
+                ("trust", "counter"),
+            ],
+            {"seat_1": -5, "seat_2": -35},
             ["seat_1"],
-            ["solo"],
         ),
-        # Both qualify (>= 30), seat_1 has higher score: R1 TT(10,10), R2 TT(20,20), R3 BT(40,10) -> Wait let's make both >= 30:
-        # 4 rounds: TT(10,10), TT(20,20), TT(30,30), TT+double_s1? Let's use 4 rounds via BT/TT:
-        # Actually R1 TT(+10,+10), R2 TT(+10,+10), R3 TT(+10,+10) = (30,30) tied co-win!
+        # Counter comeback against repeat betrayer: R1 BT (+20,-10), R2 BC (+5,+5), R3 BC (-10,+20)
         (
-            30,
+            [("betray", "trust"), ("betray", "counter"), ("betray", "counter")],
+            {"seat_1": -10, "seat_2": 20},
+            ["seat_2"],
+        ),
+        # Mutual trust tie (+30, +30) -> co-win!
+        (
             [("trust", "trust"), ("trust", "trust"), ("trust", "trust")],
+            {"seat_1": 30, "seat_2": 30},
             ["seat_1", "seat_2"],
-            ["solo"],
-        ),
-        # Both qualify (>= 20), higher score wins: R1 TT(10,10), R2 TT(20,20), R3 TT(30,30), R4 BT(50,20)
-        (
-            20,
-            [("trust", "trust"), ("trust", "trust"), ("trust", "trust"), ("betray", "trust")],
-            ["seat_1"],
-            ["solo"],
-        ),
-        # pass_threshold = 0 disables survival rule: mutual betrayal (0, 0) ties for top and co-wins!
-        (
-            0,
-            [("betray", "betray"), ("betray", "betray"), ("betray", "betray")],
-            ["seat_1", "seat_2"],
-            ["solo"],
         ),
     ],
 )
-def test_survival_threshold_outcomes(
-    pass_threshold: int,
+def test_highest_score_wins_including_negative_scores_and_ties(
     round_moves: list[tuple[str, str]],
+    expected_scores: dict[str, int],
     expected_winners: list[str],
-    expected_factions: list[str],
 ) -> None:
     plugin = TrustBetrayalPlugin()
     n_rounds = len(round_moves)
@@ -563,7 +583,6 @@ def test_survival_threshold_outcomes(
             "end_mode": "fixed",
             "min_rounds": n_rounds,
             "max_rounds": n_rounds,
-            "pass_threshold": pass_threshold,
             "enable_negotiation": False,
             "enable_post_game_chat": False,
         },
@@ -575,12 +594,12 @@ def test_survival_threshold_outcomes(
         st, _ = _play_one_round(plugin, st, {"seat_1": (m1, False), "seat_2": (m2, False)}, ctx=ctx)
 
     assert st["phase_id"] == "game_over"
+    assert st["scores"] == expected_scores
     outcome = plugin.check_outcome(st)
     assert outcome is not None
     assert outcome.winner_seats == expected_winners
-    assert outcome.winner_factions == expected_factions
-    if not expected_winners:
-        assert "及格线" in outcome.reason
+    assert outcome.winner_factions == ["solo"]
+    assert outcome.summary_stats["counter_counts"] == st["counter_counts"]
 
 
 # ---------------------------------------------------------------------------
@@ -710,9 +729,20 @@ def test_signal_noise_private_notice_isolation_and_post_game_reveal() -> None:
     assert vg.private_state["true_round_history"][0]["pairs"][0]["noise_b"] is False
     assert vg.public_board["round_history"][0]["pairs"][0]["noise_a"] is True
 
-    # Finish Round 2 & Round 3 -> enters `post_game_chat`: noise_a/noise_b NOW revealed to seat_2!
+    # Round 2: seat_1 intends "counter" and flips to "trust" under same deterministic seed!
+    st, r2_events = _play_one_round(
+        plugin,
+        st,
+        {"seat_1": ("counter", False), "seat_2": ("betray", False)},
+        ctx=_ctx(chosen_seed),
+    )
+    r2_noise = [e for e in r2_events if e.event_type == "tb.noise_notice"]
+    assert len(r2_noise) == 1
+    assert r2_noise[0].payload["intended"] == "counter"
+    assert r2_noise[0].payload["effective"] == "trust"
+
+    # Finish Round 3 -> enters `post_game_chat`: noise_a/noise_b NOW revealed to seat_2!
     ctx_rest = _ctx(999)
-    st, _ = _play_one_round(plugin, st, {"seat_1": ("trust", False), "seat_2": ("trust", False)}, ctx=ctx_rest)
     st, _ = _play_one_round(plugin, st, {"seat_1": ("trust", False), "seat_2": ("trust", False)}, ctx=ctx_rest)
     assert st["phase_id"] == "post_game_chat"
     v2_after = plugin.render_view(st, "seat_2")
@@ -764,6 +794,7 @@ def test_all_five_god_cards_and_phase_validation() -> None:
     assert v2.private_state["leaked_hints"][0]["target_seat_id"] == "seat_1"
     assert v2.private_state["leaked_hints"][0]["trust_count"] == 1
     assert v2.private_state["leaked_hints"][0]["betray_count"] == 0
+    assert v2.private_state["leaked_hints"][0]["counter_count"] == 0
 
     # Card 3: `trust_insurance` protects betrayed trust victim from -10 (sets delta to 0)
     # Card 4: `blackbox_fog` hides effective_a/effective_b, deltas, multiplier, double, insurance,
@@ -802,6 +833,7 @@ def test_all_five_god_cards_and_phase_validation() -> None:
         assert pb_s["scores"] == {"seat_1": 80, "seat_2": 80}
         assert pb_s["trust_counts"] == {"seat_1": 1, "seat_2": 1}
         assert pb_s["betray_counts"] == {"seat_1": 0, "seat_2": 0}
+        assert pb_s["counter_counts"] == {"seat_1": 0, "seat_2": 0}
         assert pb_s["trust_streaks"] == {"seat_1": 1, "seat_2": 1}
         assert pb_s["chips_left"] == {"seat_1": 1, "seat_2": 1}  # excludes fogged R2 double chip!
         assert pb_s["fogged_rounds"] == [2]
@@ -910,7 +942,6 @@ def test_match_actor_hidden_choose_zero_leakage_ws_http_and_post_game_chat(tmp_p
                     "end_mode": "fixed",
                     "min_rounds": 4,
                     "max_rounds": 4,
-                    "pass_threshold": 20,
                     "double_stake_chips": 2,
                     "enable_negotiation": True,
                     "enable_signal_noise": True,
@@ -1086,7 +1117,12 @@ def test_match_actor_hidden_choose_zero_leakage_ws_http_and_post_game_chat(tmp_p
                     "TT": [10, 10],
                     "BT": [20, -10],
                     "TB": [-10, 20],
-                    "BB": [0, 0],
+                    "BB": [-5, -5],
+                    "CB": [15, -15],
+                    "BC": [-15, 15],
+                    "CT": [-15, 15],
+                    "TC": [15, -15],
+                    "CC": [-5, -5],
                 }
 
             # Inject `sudden_death_alarm` via HTTP God intervention during Round 1 `choose`!

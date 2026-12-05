@@ -2492,6 +2492,18 @@
             ],
             "title": "Inner Thought"
           },
+          "spectator_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spectator Note",
+            "description": "Optional in-character tabletop broadcast line shown only to spectators (alias for inner_thought)."
+          },
           "mental_model": {
             "anyOf": [
               {

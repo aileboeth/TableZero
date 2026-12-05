@@ -19,6 +19,7 @@ ALLOWED_CARD_PHASES: list[str] = ["negotiate", "choose"]
 _INTENT_LABELS_ZH: dict[str, str] = {
     "trust": "信任",
     "betray": "背叛",
+    "counter": "反制",
     "undecided": "未定",
 }
 
@@ -38,7 +39,7 @@ GOD_CARDS: list[GodCardSpec] = [
     GodCardSpec(
         card_id="leak_thought",
         name="泄密电报",
-        description="截获并公开广播指定（或随机）席位的最近表态/动向线索与历史信任-背叛比例统计。",
+        description="截获并公开广播指定（或随机）席位的最近表态/动向线索与历史信任/背叛/反制比例统计。",
         allowed_phases=ALLOWED_CARD_PHASES,
         default_timing=GodCardTiming.IMMEDIATE,
         params_schema={
@@ -67,7 +68,7 @@ GOD_CARDS: list[GodCardSpec] = [
     GodCardSpec(
         card_id="blackbox_fog",
         name="暗箱迷雾",
-        description="本轮结算隐藏各桌具体的「信任/背叛」选择、加倍、保险与得分变化（公开计分板与信背统计暂不计入本轮，上帝视角与终局复盘统一揭晓）。",
+        description="本轮结算隐藏各桌具体的「信任/背叛/反制」选择、加倍、保险与得分变化（公开计分板与动作统计暂不计入本轮，上帝视角与终局复盘统一揭晓）。",
         allowed_phases=ALLOWED_CARD_PHASES,
         default_timing=GodCardTiming.IMMEDIATE,
         params_schema={
@@ -175,7 +176,8 @@ def execute_god_card(
         target_name = str(target_seat["name"])
         trust_cnt = int(new_state["trust_counts"][target_sid])
         betray_cnt = int(new_state["betray_counts"][target_sid])
-        total_moves = trust_cnt + betray_cnt
+        counter_cnt = int((new_state.get("counter_counts") or {}).get(target_sid, 0))
+        total_moves = trust_cnt + betray_cnt + counter_cnt
         trust_ratio = round(trust_cnt / total_moves, 3) if total_moves > 0 else None
 
         # Derive latest public/historical intent clue (never touches unresolved pending_actions).
@@ -192,7 +194,7 @@ def execute_god_card(
 
         if total_moves > 0:
             pct = int(round((trust_cnt / total_moves) * 100))
-            ratio_str = f"历史信任 {trust_cnt} 次 / 背叛 {betray_cnt} 次（信任率 {pct}%）"
+            ratio_str = f"历史信任 {trust_cnt} 次 / 背叛 {betray_cnt} 次 / 反制 {counter_cnt} 次（信任率 {pct}%）"
         else:
             ratio_str = "尚无历史结算记录"
 
@@ -215,6 +217,7 @@ def execute_god_card(
             "last_intent_source": last_intent_source,
             "trust_count": trust_cnt,
             "betray_count": betray_cnt,
+            "counter_count": counter_cnt,
             "trust_ratio": trust_ratio,
             "chips_left": chips_now,
             "hint_text": hint_text,

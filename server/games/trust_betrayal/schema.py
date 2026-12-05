@@ -17,8 +17,8 @@ PresetId = Literal[
 ]
 
 EndMode = Literal["fog_horizon", "fixed"]
-ChoiceMove = Literal["trust", "betray"]
-DeclaredIntent = Literal["trust", "betray", "undecided"]
+ChoiceMove = Literal["trust", "betray", "counter"]
+DeclaredIntent = Literal["trust", "betray", "counter", "undecided"]
 
 TrustBetrayalActionType = Literal[
     "negotiate_speak",
@@ -34,14 +34,24 @@ PAYOFF_MATRIX: dict[tuple[str, str], tuple[int, int]] = {
     ("trust", "trust"): (10, 10),
     ("betray", "trust"): (20, -10),
     ("trust", "betray"): (-10, 20),
-    ("betray", "betray"): (0, 0),
+    ("betray", "betray"): (-5, -5),
+    ("counter", "betray"): (15, -15),
+    ("betray", "counter"): (-15, 15),
+    ("counter", "trust"): (-15, 15),
+    ("trust", "counter"): (15, -15),
+    ("counter", "counter"): (-5, -5),
 }
 
 PAYOFF_MATRIX_SUMMARY: dict[str, list[int]] = {
     "TT": [10, 10],
     "BT": [20, -10],
     "TB": [-10, 20],
-    "BB": [0, 0],
+    "BB": [-5, -5],
+    "CB": [15, -15],
+    "BC": [-15, 15],
+    "CT": [-15, 15],
+    "TC": [15, -15],
+    "CC": [-5, -5],
 }
 
 FACTIONS_META: list[dict[str, str]] = [
@@ -54,7 +64,7 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
         "id": "duel_1v1_classic",
         "preset_id": "duel_1v1_classic",
         "name": "2人标准迷雾局",
-        "description": "经典双人重复囚徒困境：8~12轮迷雾终局防倒推背刺，55分及格线防互背双输，配2枚双倍筹码与战前谈判。",
+        "description": "三元心理博弈（信任/背叛/反制）：互信 +10/+10、单背 +20/-10、互背 -5/-5、反制抓背 +15/-15、信任反吃反制 +15/-15；对称30分差、无及格线高分胜，8~12轮迷雾终局配2枚双倍筹码。",
         "recommended_players": 2,
         "config": {
             "preset_id": "duel_1v1_classic",
@@ -62,7 +72,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             "min_rounds": 8,
             "max_rounds": 12,
             "end_chance_after_min": 0.35,
-            "pass_threshold": 55,
             "double_stake_chips": 2,
             "enable_negotiation": True,
             "enable_signal_noise": False,
@@ -74,7 +83,7 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
         "id": "duel_1v1_fixed10",
         "preset_id": "duel_1v1_fixed10",
         "name": "2人十轮定局",
-        "description": "固定10轮公开终局、60分及格线，考验精确收官倒推、承诺博弈与双倍筹码爆发时机。",
+        "description": "固定10轮三元心理读心决战（无及格线、允许负分、高分获胜），考验精确收官读心、反制抓背刺与双倍筹码爆发时机。",
         "recommended_players": 2,
         "config": {
             "preset_id": "duel_1v1_fixed10",
@@ -82,7 +91,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             "min_rounds": 10,
             "max_rounds": 10,
             "end_chance_after_min": 0.0,
-            "pass_threshold": 60,
             "double_stake_chips": 2,
             "enable_negotiation": True,
             "enable_signal_noise": False,
@@ -94,7 +102,7 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
         "id": "duel_1v1_noisy",
         "preset_id": "duel_1v1_noisy",
         "name": "2人迷雾噪声局",
-        "description": "开启15%信号噪声扰动！选择可能意外翻转且对手不知情，50分及格线考验宽容机制与真假背叛辨识。",
+        "description": "开启15%信号噪声扰动！选择可能意外翻转且对手不知情，考验在迷雾与噪声中分辨误伤、恶意背刺与反制设伏的能力。",
         "recommended_players": 2,
         "config": {
             "preset_id": "duel_1v1_noisy",
@@ -102,7 +110,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             "min_rounds": 8,
             "max_rounds": 12,
             "end_chance_after_min": 0.35,
-            "pass_threshold": 50,
             "double_stake_chips": 2,
             "enable_negotiation": True,
             "enable_signal_noise": True,
@@ -114,7 +121,7 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
         "id": "arena_4p_robin",
         "preset_id": "arena_4p_robin",
         "name": "4人循环锦标赛",
-        "description": "4人贝格尔循环两两配对，6~9轮迷雾终局与45分及格线，声誉传播与多方外交心理战全面拉满。",
+        "description": "4人贝格尔循环两两配对，6~9轮迷雾终局、无及格线高分夺冠，声誉传播、三元猜心与多方外交全面拉满。",
         "recommended_players": 4,
         "config": {
             "preset_id": "arena_4p_robin",
@@ -122,7 +129,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             "min_rounds": 6,
             "max_rounds": 9,
             "end_chance_after_min": 0.40,
-            "pass_threshold": 45,
             "double_stake_chips": 2,
             "enable_negotiation": True,
             "enable_signal_noise": False,
@@ -134,7 +140,7 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
         "id": "arena_6p_robin",
         "preset_id": "arena_6p_robin",
         "name": "6人巨头锦标赛",
-        "description": "6人全循环巅峰锦标赛，5~10轮迷雾终局与40分及格线，多席位结盟、互信刷分与精准收割并存。",
+        "description": "6人全循环巅峰锦标赛，5~10轮迷雾终局、无及格线高分夺冠，多席位结盟、精准背刺与反制翻盘并存。",
         "recommended_players": 6,
         "config": {
             "preset_id": "arena_6p_robin",
@@ -142,7 +148,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             "min_rounds": 5,
             "max_rounds": 10,
             "end_chance_after_min": 0.40,
-            "pass_threshold": 40,
             "double_stake_chips": 2,
             "enable_negotiation": True,
             "enable_signal_noise": False,
@@ -171,7 +176,6 @@ class TrustBetrayalConfig(BaseModel):
     min_rounds: int = Field(default=8, ge=3, le=20)
     max_rounds: int = Field(default=12, ge=3, le=24)
     end_chance_after_min: float = Field(default=0.35, ge=0.0, le=1.0)
-    pass_threshold: int = Field(default=55, ge=0, le=200)
     double_stake_chips: int = Field(default=2, ge=0, le=5)
     enable_negotiation: bool = True
     enable_signal_noise: bool = False
@@ -279,18 +283,10 @@ def build_config_json_schema() -> dict[str, Any]:
                 "maximum": 1.0,
                 "default": 0.35,
             },
-            "pass_threshold": {
-                "type": "integer",
-                "title": "生存及格线分数",
-                "description": "终局夺冠最低分数门槛（0~200）；若全员未达标则共同失败双输，设为 0 可关闭及格线机制。",
-                "minimum": 0,
-                "maximum": 200,
-                "default": 55,
-            },
             "double_stake_chips": {
                 "type": "integer",
                 "title": "每人双倍筹码数",
-                "description": "每位玩家开局持有的加倍筹码数量（0~5）；单方押注本桌收益 ×2，双方同时押注 ×4。",
+                "description": "每位玩家开局持有的加倍筹码数量（0~5）；单方押注本桌盈亏 ×2，双方同时押注 ×4（负分也会同步放大）。",
                 "minimum": 0,
                 "maximum": 5,
                 "default": 2,
@@ -304,7 +300,7 @@ def build_config_json_schema() -> dict[str, Any]:
             "enable_signal_noise": {
                 "type": "boolean",
                 "title": "开启信号噪声扰动",
-                "description": "开启后玩家提交的选择可能按概率意外翻转（信任↔背叛），且仅私密通知当事人本人。",
+                "description": "开启后玩家提交的选择可能按概率意外翻转（信任↔背叛、反制→信任），且仅私密通知当事人本人。",
                 "default": False,
             },
             "noise_probability": {
@@ -377,9 +373,9 @@ MENTAL_MODEL_SCHEMA: dict[str, Any] = {
             "type": "object",
             "additionalProperties": {
                 "type": "string",
-                "enum": ["trust", "betray", "uncertain"],
+                "enum": ["trust", "betray", "counter", "uncertain"],
             },
-            "description": "键为对手 seat_id，值为预测其下步选择（trust / betray / uncertain）。",
+            "description": "键为对手 seat_id，值为预测其下步选择（trust / betray / counter / uncertain）。",
         },
         "strategy_note": {
             "type": "string",

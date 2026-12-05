@@ -1,11 +1,12 @@
 """Complete GamePlugin implementation for《信任与背叛》(`trust_betrayal`).
 
 Implements:
-- 2~6 player Iterated Prisoner's Dilemma with Berger round-robin pairing & odd-seat BYE (+5)
-- Exact payoff matrix (+10/+10, +20/-10, -10/+20, 0/0), double-stake chips (×2 / ×4 / ×8 with God card)
-- Survival threshold (`pass_threshold`) anti-mutual-betrayal victory & co-win rules
+- 2~6 player 3-way psychological mind-game (`trust` / `betray` / `counter`) with Berger round-robin pairing & odd-seat BYE (+5)
+- Exact 3x3 payoff matrix (+10/+10, +20/-10, -5/-5, counter vs betray +15/-15, trust vs counter +15/-15, counter vs counter -5/-5)
+- Double-stake chips (×2 / ×4 / ×8 with God card; scales both positive and negative deltas)
+- No pass threshold: negative scores allowed, highest score wins (ties share co-victory)
 - Deterministic `fixed` vs `fog_horizon` end condition via `StepContext.rng`
-- Optional independent Signal Noise with strict private `tb.noise_notice` isolation
+- Optional independent Signal Noise (trust<->betray, counter->trust) with strict private `tb.noise_notice` isolation
 - `negotiate` (SEQUENTIAL, PUBLIC) -> `choose` (SIMULTANEOUS, HIDDEN) -> `resolve_round` (SYSTEM_AUTO)
   -> `post_game_chat` (SEQUENTIAL) -> `game_over`
 - 5 God Event Cards (`high_stakes_round`, `leak_thought`, `trust_insurance`, `blackbox_fog`, `sudden_death_alarm`)
@@ -67,7 +68,14 @@ PHASE_LABELS: dict[str, str] = {
 _CHOICE_ZH: dict[str, str] = {
     "trust": "信任",
     "betray": "背叛",
+    "counter": "反制",
     "undecided": "未定",
+}
+
+_NOISE_FLIP_MAP: dict[str, str] = {
+    "trust": "betray",
+    "betray": "trust",
+    "counter": "trust",
 }
 
 DEFAULT_AVATAR_COLORS: tuple[str, ...] = (
@@ -146,9 +154,9 @@ class TrustBetrayalPlugin:
             name="信任与背叛",
             version="1.0.0",
             description=(
-                "2~6 人经典博弈论与心理谈判对战：重复囚徒困境（+10/+10、+20/-10、0/0）、"
-                "生存及格线防双输机制、双倍筹码加注、迷雾终局/固定轮次、可选信号噪声扰动、"
-                "多人贝格尔循环锦标赛及 5 张上帝干预事件卡。"
+                "2~6 人三元心理推理对战（信任 / 背叛 / 反制）：互信 +10/+10、单背 +20/-10、互背 -5/-5、"
+                "反制抓背 +15/-15、信任反吃反制 +15/-15、双反制 -5/-5；允许负分、无及格线高分获胜，"
+                "配双倍筹码加注、迷雾终局/固定轮次、可选信号噪声、多人贝格尔循环赛与 5 张上帝卡。"
             ),
             min_players=2,
             max_players=6,
@@ -234,6 +242,7 @@ class TrustBetrayalPlugin:
             "chips_left": {sid: init_chips for sid in seat_order},
             "trust_counts": {sid: 0 for sid in seat_order},
             "betray_counts": {sid: 0 for sid in seat_order},
+            "counter_counts": {sid: 0 for sid in seat_order},
             "trust_streaks": {sid: 0 for sid in seat_order},
             "current_pairs": pairs_r1,
             "bye_seat": bye_r1,
@@ -266,7 +275,6 @@ class TrustBetrayalPlugin:
                     "end_mode": norm_cfg["end_mode"],
                     "min_rounds": norm_cfg["min_rounds"],
                     "max_rounds": norm_cfg["max_rounds"],
-                    "pass_threshold": norm_cfg["pass_threshold"],
                     "double_stake_chips": init_chips,
                     "enable_negotiation": enable_neg,
                     "enable_signal_noise": norm_cfg["enable_signal_noise"],
@@ -274,7 +282,7 @@ class TrustBetrayalPlugin:
                 },
                 summary_text=(
                     f"《信任与背叛》开局（{seat_count} 人 · {norm_cfg['preset_id']}），"
-                    f"及格线 {norm_cfg['pass_threshold']} 分，每人 {init_chips} 枚双倍筹码。"
+                    f"三元暗牌（信任/背叛/反制），无及格线高分胜，每人 {init_chips} 枚双倍筹码。"
                 ),
             ),
             self._make_round_started_event(state, 1, pairs_r1, bye_r1),
@@ -378,7 +386,7 @@ class TrustBetrayalPlugin:
                     label="战前谈判发言",
                     description=(
                         f"第 {round_no} 轮面对 {opp_label} 发表战前喊话并声明公开意向"
-                        "（口头表态不具系统强制力，密室抉择时仍可自由选择）。"
+                        "（口头表态不具系统强制力，密室抉择时仍可自由选择信任/背叛/反制）。"
                     ),
                     params_schema={
                         "type": "object",
@@ -393,22 +401,26 @@ class TrustBetrayalPlugin:
                             },
                             "declared_intent": {
                                 "type": "string",
-                                "enum": ["trust", "betray", "undecided"],
-                                "description": "公开表态意向：trust(信任) / betray(背叛) / undecided(未定)。",
+                                "enum": ["trust", "betray", "counter", "undecided"],
+                                "description": "公开表态意向：trust(信任) / betray(背叛) / counter(反制) / undecided(未定)。",
                             },
                         },
                     },
                     examples=[
                         {
-                            "message": "这一轮我愿意先释出诚意选择信任，先把分数稳过及格线再说。",
+                            "message": "这一轮我愿意先释出诚意选择信任，稳稳互信各拿 +10。",
                             "declared_intent": "trust",
                         },
                         {
-                            "message": "我对上轮的局势还有顾虑，先听听你的态度再做决定。",
+                            "message": "你上轮已经动过刀了，这轮再敢偷袭我就直接反制抓包！",
+                            "declared_intent": "counter",
+                        },
+                        {
+                            "message": "我对局势还有顾虑，先听听你的态度再决定。",
                             "declared_intent": "undecided",
                         },
                         {
-                            "message": "如果你继续试探我的底线，本轮我将不再手软直接背叛。",
+                            "message": "如果你准备靠反制吓唬我，我可不会惯着你。",
                             "declared_intent": "betray",
                         },
                     ],
@@ -436,7 +448,8 @@ class TrustBetrayalPlugin:
                 examples = [
                     {"choice": "trust", "use_double_stake": False},
                     {"choice": "betray", "use_double_stake": False},
-                    {"choice": "trust", "use_double_stake": True},
+                    {"choice": "counter", "use_double_stake": False},
+                    {"choice": "counter", "use_double_stake": True},
                 ]
             else:
                 double_prop = {
@@ -448,6 +461,7 @@ class TrustBetrayalPlugin:
                 examples = [
                     {"choice": "trust", "use_double_stake": False},
                     {"choice": "betray", "use_double_stake": False},
+                    {"choice": "counter", "use_double_stake": False},
                 ]
 
             return [
@@ -455,8 +469,8 @@ class TrustBetrayalPlugin:
                     action_type="commit_choice",
                     label="密室抉择",
                     description=(
-                        f"第 {round_no} 轮对阵 {opp_label}：秘密锁定「信任(trust)」或「背叛(betray)」，"
-                        f"并决定是否使用双倍筹码（当前剩余 {chips} 枚）。"
+                        f"第 {round_no} 轮对阵 {opp_label}：秘密锁定「信任(trust)」「背叛(betray)」或「反制(counter)」，"
+                        f"并决定是否使用双倍筹码（当前剩余 {chips} 枚，负分也会同步放大）。"
                     ),
                     params_schema={
                         "type": "object",
@@ -465,8 +479,8 @@ class TrustBetrayalPlugin:
                         "properties": {
                             "choice": {
                                 "type": "string",
-                                "enum": ["trust", "betray"],
-                                "description": "本轮秘密选择：trust(信任) 或 betray(背叛)。",
+                                "enum": ["trust", "betray", "counter"],
+                                "description": "本轮秘密选择：trust(信任) / betray(背叛) / counter(反制抓背叛)。",
                             },
                             "use_double_stake": double_prop,
                         },
@@ -539,14 +553,14 @@ class TrustBetrayalPlugin:
             if action.action_type != "negotiate_speak":
                 return _schema_err(
                     "当前阶段须提交 action_type='negotiate_speak'。",
-                    "请提交 message（1~240字）与 declared_intent（trust/betray/undecided）。",
+                    "请提交 message（1~240字）与 declared_intent（trust/betray/counter/undecided）。",
                 )
             try:
                 parsed_neg = NegotiateSpeakPayload.model_validate(action.payload)
             except ValidationError as exc:
                 return _schema_err(
                     f"negotiate_speak 参数格式错误：{exc.errors()[0]['msg']}",
-                    "请提供 1~240 字非空 message，以及 declared_intent（trust / betray / undecided）。",
+                    "请提供 1~240 字非空 message，以及 declared_intent（trust / betray / counter / undecided）。",
                 )
             if not parsed_neg.message.strip():
                 return _schema_err(
@@ -561,14 +575,14 @@ class TrustBetrayalPlugin:
             if action.action_type != "commit_choice":
                 return _schema_err(
                     "当前阶段须提交 action_type='commit_choice'。",
-                    "请提交 choice（trust/betray）与 use_double_stake（true/false）。",
+                    "请提交 choice（trust/betray/counter）与 use_double_stake（true/false）。",
                 )
             try:
                 parsed_c = CommitChoicePayload.model_validate(action.payload)
             except ValidationError as exc:
                 return _schema_err(
                     f"commit_choice 参数格式错误：{exc.errors()[0]['msg']}",
-                    "choice 只能为 'trust' 或 'betray'，use_double_stake 为布尔值。",
+                    "choice 只能为 'trust'、'betray' 或 'counter'，use_double_stake 为布尔值。",
                 )
             if parsed_c.use_double_stake and int(state["chips_left"][seat_id]) <= 0:
                 return _move_err(
@@ -851,11 +865,11 @@ class TrustBetrayalPlugin:
             if double_b:
                 new_state["chips_left"][seat_b] -= 1
 
-            # Signal Noise: independent roll per seat using ctx.rng
+            # Signal Noise: independent roll per seat using ctx.rng (1 draw per seat)
             noise_a = bool(enable_noise and noise_prob > 0.0 and ctx.rng.random() < noise_prob)
-            eff_a = ("betray" if intended_a == "trust" else "trust") if noise_a else intended_a
+            eff_a = _NOISE_FLIP_MAP.get(intended_a, "trust") if noise_a else intended_a
             noise_b = bool(enable_noise and noise_prob > 0.0 and ctx.rng.random() < noise_prob)
-            eff_b = ("betray" if intended_b == "trust" else "trust") if noise_b else intended_b
+            eff_b = _NOISE_FLIP_MAP.get(intended_b, "trust") if noise_b else intended_b
 
             base_mult = (2 if double_a else 1) * (2 if double_b else 1)
             multiplier = base_mult * (2 if high_stakes else 1)
@@ -881,8 +895,11 @@ class TrustBetrayalPlugin:
                 if eff == "trust":
                     new_state["trust_counts"][sid] += 1
                     new_state["trust_streaks"][sid] += 1
-                else:
+                elif eff == "betray":
                     new_state["betray_counts"][sid] += 1
+                    new_state["trust_streaks"][sid] = 0
+                else:
+                    new_state.setdefault("counter_counts", {s: 0 for s in new_state["seat_order"]})[sid] += 1
                     new_state["trust_streaks"][sid] = 0
 
             new_state["seats"][seat_a]["my_history"].append(
@@ -1180,6 +1197,8 @@ class TrustBetrayalPlugin:
             board_chips = {sid: int(val) for sid, val in state["chips_left"].items()}
             board_trust_counts = {sid: int(val) for sid, val in state["trust_counts"].items()}
             board_betray_counts = {sid: int(val) for sid, val in state["betray_counts"].items()}
+            raw_counters = state.get("counter_counts") or {}
+            board_counter_counts = {sid: int(raw_counters.get(sid, 0)) for sid in state["seat_order"]}
             board_trust_streaks = {sid: int(val) for sid, val in state["trust_streaks"].items()}
             fogged_rounds: list[int] = [
                 int(entry["round"])
@@ -1192,6 +1211,7 @@ class TrustBetrayalPlugin:
             board_chips = pub_stats["chips_left"]
             board_trust_counts = pub_stats["trust_counts"]
             board_betray_counts = pub_stats["betray_counts"]
+            board_counter_counts = pub_stats["counter_counts"]
             board_trust_streaks = pub_stats["trust_streaks"]
             fogged_rounds = pub_stats["fogged_rounds"]
 
@@ -1203,7 +1223,6 @@ class TrustBetrayalPlugin:
             "end_mode": str(cfg["end_mode"]),
             "min_rounds": int(cfg["min_rounds"]),
             "max_rounds": int(cfg["max_rounds"]),
-            "pass_threshold": int(cfg["pass_threshold"]),
             "enable_negotiation": bool(cfg["enable_negotiation"]),
             "enable_signal_noise": bool(cfg["enable_signal_noise"]),
             "noise_probability": float(cfg["noise_probability"]),
@@ -1213,6 +1232,7 @@ class TrustBetrayalPlugin:
             "chips_left": board_chips,
             "trust_counts": board_trust_counts,
             "betray_counts": board_betray_counts,
+            "counter_counts": board_counter_counts,
             "trust_streaks": board_trust_streaks,
             "fogged_rounds": fogged_rounds,
             "current_pairs": [list(p) for p in state["current_pairs"]],
@@ -1227,19 +1247,15 @@ class TrustBetrayalPlugin:
         }
 
         if viewer == "god":
-            pass_threshold = int(cfg["pass_threshold"])
+            raw_counters = state.get("counter_counts") or {}
             all_seats = {
                 sid: {
                     "score": int(state["scores"][sid]),
                     "chips_left": int(state["chips_left"][sid]),
                     "trust_count": int(state["trust_counts"][sid]),
                     "betray_count": int(state["betray_counts"][sid]),
+                    "counter_count": int(raw_counters.get(sid, 0)),
                     "trust_streak": int(state["trust_streaks"][sid]),
-                    "qualified": (
-                        int(state["scores"][sid]) >= pass_threshold
-                        if pass_threshold > 0
-                        else True
-                    ),
                 }
                 for sid in state["seat_order"]
             }
@@ -1306,6 +1322,7 @@ class TrustBetrayalPlugin:
         chips_left: dict[str, int] = {sid: init_chips for sid in seat_order}
         trust_counts: dict[str, int] = {sid: 0 for sid in seat_order}
         betray_counts: dict[str, int] = {sid: 0 for sid in seat_order}
+        counter_counts: dict[str, int] = {sid: 0 for sid in seat_order}
         trust_streaks: dict[str, int] = {sid: 0 for sid in seat_order}
         fogged_rounds: list[int] = []
 
@@ -1335,8 +1352,11 @@ class TrustBetrayalPlugin:
                     if eff == "trust":
                         trust_counts[sid] += 1
                         trust_streaks[sid] += 1
-                    else:
+                    elif eff == "betray":
                         betray_counts[sid] += 1
+                        trust_streaks[sid] = 0
+                    else:
+                        counter_counts[sid] += 1
                         trust_streaks[sid] = 0
             if round_had_fog:
                 fogged_rounds.append(round_no)
@@ -1346,6 +1366,7 @@ class TrustBetrayalPlugin:
             "chips_left": chips_left,
             "trust_counts": trust_counts,
             "betray_counts": betray_counts,
+            "counter_counts": counter_counts,
             "trust_streaks": trust_streaks,
             "fogged_rounds": fogged_rounds,
         }
@@ -1433,43 +1454,26 @@ class TrustBetrayalPlugin:
         end_reason_code: str,
     ) -> GameOutcome:
         cfg = state["config"]
-        pass_threshold = int(cfg["pass_threshold"])
         seat_order: list[str] = list(state["seat_order"])
         scores: dict[str, int] = {sid: int(state["scores"][sid]) for sid in seat_order}
         seats = state["seats"]
 
-        qualified = (
-            [sid for sid in seat_order if scores[sid] >= pass_threshold]
-            if pass_threshold > 0
-            else list(seat_order)
-        )
+        top_score = max(scores[sid] for sid in seat_order)
+        top_seats = [sid for sid in seat_order if scores[sid] == top_score]
+        winner_seats = top_seats
+        winner_factions = ["solo"]
 
-        if not qualified:
-            winner_seats: list[str] = []
-            winner_factions: list[str] = []
-            win_code = "MUTUAL_FAILURE_BELOW_THRESHOLD"
-            reason = f"无人达到及格线（{pass_threshold} 分），互相猜忌导致全员失败！"
+        if len(top_seats) == 1:
+            w_sid = top_seats[0]
+            w_name = seats[w_sid]["name"]
+            win_code = "SOLO_VICTORY"
+            reason = f"{w_name}（{w_sid}）以 {top_score} 分夺得本局胜利！"
         else:
-            top_score = max(scores[sid] for sid in qualified)
-            top_qualified = [sid for sid in qualified if scores[sid] == top_score]
-            winner_seats = top_qualified
-            winner_factions = ["solo"]
-            if len(top_qualified) == 1:
-                w_sid = top_qualified[0]
-                w_name = seats[w_sid]["name"]
-                win_code = "SOLO_VICTORY"
-                if pass_threshold > 0 and len(qualified) == 1 and len(seat_order) > 1:
-                    reason = (
-                        f"{w_name}（{w_sid}）以 {top_score} 分成为唯一达到及格线"
-                        f"（{pass_threshold} 分）的胜者！"
-                    )
-                else:
-                    reason = f"{w_name}（{w_sid}）以 {top_score} 分夺得本局胜利！"
-            else:
-                names = "、".join(f"{seats[sid]['name']}({sid})" for sid in top_qualified)
-                win_code = "CO_VICTORY"
-                reason = f"{names} 同以 {top_score} 分并列榜首，达成双赢共存！"
+            names = "、".join(f"{seats[sid]['name']}({sid})" for sid in top_seats)
+            win_code = "CO_VICTORY"
+            reason = f"{names} 同以 {top_score} 分并列榜首，共享本局胜利！"
 
+        raw_counters = state.get("counter_counts") or {sid: 0 for sid in seat_order}
         return GameOutcome(
             winner_seats=winner_seats,
             winner_factions=winner_factions,
@@ -1481,10 +1485,9 @@ class TrustBetrayalPlugin:
                 "rounds_played": int(state["round"]),
                 "preset_id": str(cfg["preset_id"]),
                 "end_mode": str(cfg["end_mode"]),
-                "pass_threshold": pass_threshold,
-                "qualified_seats": qualified,
                 "trust_counts": dict(state["trust_counts"]),
                 "betray_counts": dict(state["betray_counts"]),
+                "counter_counts": {sid: int(raw_counters.get(sid, 0)) for sid in seat_order},
                 "chips_left": dict(state["chips_left"]),
             },
         )

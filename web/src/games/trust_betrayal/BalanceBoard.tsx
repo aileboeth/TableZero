@@ -11,7 +11,6 @@ import {
   TB_COLORS,
   fmtDelta,
   getChipsLeft,
-  getPassThreshold,
   getScore,
   readPayoff,
   seatNo,
@@ -55,6 +54,28 @@ export function BetrayGlyph({ size = 16, color = TB_COLORS.betray }: { size?: nu
       <path d="M7.8 2.6L2.8 9L7.8 15.4" stroke={color} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
       <path d="M10.2 2.6L15.2 9L10.2 15.4" stroke={color} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
       <path d="M11.6 4.2L6.4 13.8" stroke={color} strokeWidth="1.55" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** Counter geometric parry-reflect hexagon & rebound mark (Steel Blue #3E6A99) */
+export function CounterGlyph({ size = 16, color = TB_COLORS.info }: { size?: number; color?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <path
+        d="M9 2.2L15 5.6V12.4L9 15.8L3 12.4V5.6L9 2.2Z"
+        stroke={color}
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M6.4 10.6L9 7.2L11.6 10.6"
+        stroke={color}
+        strokeWidth="1.55"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path d="M9 7.4V12.4" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
     </svg>
   );
 }
@@ -306,7 +327,6 @@ function DuelBoard({
   const pb = view.public_board ?? {};
   const phase = String(view.phase_id ?? pb.phase_id ?? "");
   const round = Number(pb.round ?? view.round_no ?? 1) || 1;
-  const threshold = getPassThreshold(view);
   const payoff = readPayoff(view);
 
   const seatA = orderedSeats[0];
@@ -376,7 +396,7 @@ function DuelBoard({
             seats={seats}
             god={god}
             reveal={reveal}
-            threshold={threshold}
+            opponentScore={scoreB}
             maxChips={maxChipsInit}
             lastDelta={getLatestDeltaForSeat(history, seatA.seat_id)}
             presence={presences[seatA.seat_id]}
@@ -417,46 +437,38 @@ function DuelBoard({
             compact={compact}
           />
 
-          {threshold > 0 && (
-            <div
-              className="mono"
-              style={{
-                padding: "1px 7px",
-                borderRadius: 999,
-                background: TB_COLORS.amberBg,
-                border: `1px solid ${TB_COLORS.amberBorder}`,
-                color: TB_COLORS.amber,
-                fontSize: 10.5,
-                fontWeight: 600,
-                whiteSpace: "nowrap",
-              }}
-            >
-              及格线 {threshold}分
-            </div>
-          )}
+          <div
+            className="mono"
+            style={{
+              padding: "1px 7px",
+              borderRadius: 999,
+              background: scoreA === scoreB ? "var(--bg-1)" : TB_COLORS.clayBg,
+              border: `1px solid ${scoreA === scoreB ? "var(--line)" : TB_COLORS.clayBorder}`,
+              color: scoreA === scoreB ? "var(--tx-2)" : TB_COLORS.clayDeep,
+              fontSize: 10.5,
+              fontWeight: 600,
+              whiteSpace: "nowrap",
+            }}
+          >
+            {scoreA === scoreB ? "分差 0 · 高分胜" : `分差 ${Math.abs(scoreA - scoreB)} 分`}
+          </div>
 
           {!compact && (
             <div
               className="mono muted"
               style={{
-                fontSize: 9.8,
+                fontSize: 9.6,
                 lineHeight: 1.4,
                 letterSpacing: "-0.01em",
                 marginTop: 1,
               }}
-              title="互信 / 单背 / 互背 基础分值"
+              title="互信 / 单背 / 反制抓背 / 互背 基础分值"
             >
-              <span style={{ color: TB_COLORS.trust }}>
-                +{payoff.mutualTrust}/+{payoff.mutualTrust}
-              </span>
+              <span style={{ color: TB_COLORS.trust }}>信+{payoff.mutualTrust}</span>
               {" · "}
-              <span style={{ color: TB_COLORS.betray }}>
-                +{payoff.betrayWin}/{payoff.trustLose}
-              </span>
+              <span style={{ color: TB_COLORS.betray }}>背+{payoff.betrayWin}</span>
               {" · "}
-              <span>
-                {payoff.mutualBetray}/{payoff.mutualBetray}
-              </span>
+              <span style={{ color: TB_COLORS.info }}>反+{payoff.counterWin}</span>
             </div>
           )}
         </div>
@@ -469,7 +481,7 @@ function DuelBoard({
             seats={seats}
             god={god}
             reveal={reveal}
-            threshold={threshold}
+            opponentScore={scoreA}
             maxChips={maxChipsInit}
             lastDelta={getLatestDeltaForSeat(history, seatB.seat_id)}
             presence={presences[seatB.seat_id]}
@@ -503,7 +515,6 @@ function DuelBoard({
           seatA={seatA}
           seatB={seatB}
           history={history}
-          threshold={threshold}
           minRounds={Number(pb.min_rounds ?? 0)}
           maxRounds={Number(pb.max_rounds ?? 0)}
           endMode={String(pb.end_mode ?? "fog_horizon")}
@@ -588,12 +599,11 @@ function AnimatedBalanceScaleSvg({
 
 function DuelSeatCard({
   seat,
-  side,
   view,
   seats,
   god,
   reveal,
-  threshold,
+  opponentScore,
   maxChips,
   lastDelta,
   presence,
@@ -613,7 +623,7 @@ function DuelSeatCard({
   seats: SeatInfo[];
   god: boolean;
   reveal: boolean;
-  threshold: number;
+  opponentScore: number;
   maxChips: number;
   lastDelta: number | null;
   presence?: Presence;
@@ -632,9 +642,10 @@ function DuelSeatCard({
   const chips = getChipsLeft(view, seat.seat_id);
   const trustCnt = Number(pb.trust_counts?.[seat.seat_id] ?? 0);
   const betrayCnt = Number(pb.betray_counts?.[seat.seat_id] ?? 0);
+  const counterCnt = Number(pb.counter_counts?.[seat.seat_id] ?? 0);
   const streak = Number(pb.trust_streaks?.[seat.seat_id] ?? 0);
-  const passed = threshold > 0 && score >= threshold;
-  const progressRatio = threshold > 0 ? Math.max(0, Math.min(1, score / threshold)) : 0;
+  const scoreDiff = score - opponentScore;
+  const isLeading = scoreDiff > 0;
   const over = phase === "game_over" || phase === "post_game_chat";
 
   const isThinking = presence?.state === "thinking";
@@ -673,7 +684,7 @@ function DuelSeatCard({
       }}
       title="点击锁定/取消聚焦该席位"
     >
-      {/* Header Row: Avatar + Name + Pass Badge */}
+      {/* Header Row: Avatar + Name + Leader/Winner Badge */}
       <div className="row between" style={{ gap: 6, minWidth: 0 }}>
         <div className="row" style={{ gap: 7, minWidth: 0 }}>
           <Avatar
@@ -700,23 +711,7 @@ function DuelSeatCard({
           </div>
         </div>
 
-        {passed ? (
-          <span
-            style={{
-              padding: "1px 7px",
-              borderRadius: 999,
-              background: TB_COLORS.trustBg,
-              border: `1px solid ${TB_COLORS.trustBorder}`,
-              color: TB_COLORS.trust,
-              fontSize: 10.5,
-              fontWeight: 600,
-              whiteSpace: "nowrap",
-              flex: "none",
-            }}
-          >
-            已过线
-          </span>
-        ) : isWinner ? (
+        {isWinner ? (
           <span
             style={{
               padding: "1px 7px",
@@ -732,6 +727,23 @@ function DuelSeatCard({
           >
             胜出
           </span>
+        ) : !over && isLeading ? (
+          <span
+            className="mono"
+            style={{
+              padding: "1px 7px",
+              borderRadius: 999,
+              background: TB_COLORS.trustBg,
+              border: `1px solid ${TB_COLORS.trustBorder}`,
+              color: TB_COLORS.trust,
+              fontSize: 10.5,
+              fontWeight: 600,
+              whiteSpace: "nowrap",
+              flex: "none",
+            }}
+          >
+            领先 +{scoreDiff}
+          </span>
         ) : null}
       </div>
 
@@ -744,7 +756,7 @@ function DuelSeatCard({
             suffix="分"
             style={{
               fontWeight: 700,
-              color: passed ? TB_COLORS.trust : score < 0 ? TB_COLORS.betray : "var(--tx-0)",
+              color: isWinner && score >= 0 ? TB_COLORS.trust : score < 0 ? TB_COLORS.betray : "var(--tx-0)",
             }}
           />
           {lastDelta !== null && (
@@ -766,37 +778,14 @@ function DuelSeatCard({
           )}
         </div>
 
-        <span className="mono muted" style={{ fontSize: 11 }}>
+        <span className="mono muted" style={{ fontSize: 10.8 }}>
           <span style={{ color: TB_COLORS.trust, fontWeight: 600 }}>信 {trustCnt}</span>
           {" · "}
           <span style={{ color: TB_COLORS.betray, fontWeight: 600 }}>背 {betrayCnt}</span>
+          {" · "}
+          <span style={{ color: TB_COLORS.info, fontWeight: 600 }}>反 {counterCnt}</span>
         </span>
       </div>
-
-      {/* Threshold Progress Bar */}
-      {threshold > 0 && (
-        <div className="col" style={{ gap: 3 }}>
-          <div style={{ height: 5, borderRadius: 4, background: "var(--bg-1)", overflow: "hidden", position: "relative" }}>
-            <motion.div
-              style={{
-                height: "100%",
-                borderRadius: 4,
-                background: passed ? TB_COLORS.trust : seat.avatar_color,
-                transformOrigin: side === "left" ? "0 50%" : "0 50%",
-              }}
-              initial={{ width: "0%" }}
-              animate={{ width: `${Math.round(progressRatio * 100)}%` }}
-              transition={spring.fluid}
-            />
-          </div>
-          <div className="row between mono muted" style={{ fontSize: 10 }}>
-            <span>{passed ? "生存线达成" : `距及格线 ${Math.max(0, threshold - score)} 分`}</span>
-            <span>
-              {score}/{threshold}
-            </span>
-          </div>
-        </div>
-      )}
 
       {/* Chips & Live Status Footer */}
       <div
@@ -846,8 +835,8 @@ function DuelSeatCard({
         {/* Phase-Aware Live Status / God Pending Choice Preview */}
         <div className="row" style={{ gap: 4 }}>
           {over ? (
-            <span style={{ color: passed || isWinner ? TB_COLORS.trust : "var(--tx-2)", fontWeight: 600 }}>
-              {isWinner ? "终局胜者" : passed ? "已过生存线" : threshold > 0 ? "未达及格线" : "已完赛"}
+            <span style={{ color: isWinner ? TB_COLORS.clayDeep : "var(--tx-2)", fontWeight: 600 }}>
+              {isWinner ? "终局胜者" : "已完赛"}
             </span>
           ) : phase === "choose" ? (
             pendingChoice ? (
@@ -857,14 +846,20 @@ function DuelSeatCard({
                   gap: 4,
                   padding: "1px 7px",
                   borderRadius: 6,
-                  background: pendingChoice === "trust" ? TB_COLORS.trustBg : TB_COLORS.betrayBg,
-                  border: `1px solid ${pendingChoice === "trust" ? TB_COLORS.trustBorder : TB_COLORS.betrayBorder}`,
-                  color: pendingChoice === "trust" ? TB_COLORS.trust : TB_COLORS.betray,
+                  background: CHOICE_META[pendingChoice]?.bg ?? "var(--bg-1)",
+                  border: `1px solid ${CHOICE_META[pendingChoice]?.border ?? "var(--line)"}`,
+                  color: CHOICE_META[pendingChoice]?.color ?? "var(--tx-1)",
                   fontWeight: 700,
                   fontSize: 11,
                 }}
               >
-                {pendingChoice === "trust" ? <TrustGlyph size={12} /> : <BetrayGlyph size={12} />}
+                {pendingChoice === "trust" ? (
+                  <TrustGlyph size={12} />
+                ) : pendingChoice === "counter" ? (
+                  <CounterGlyph size={12} />
+                ) : (
+                  <BetrayGlyph size={12} />
+                )}
                 <span>暗牌：{CHOICE_META[pendingChoice]?.zh ?? pendingChoice}</span>
                 {pendingDouble && (
                   <span style={{ color: TB_COLORS.amber, marginLeft: 2 }}>×2</span>
@@ -914,7 +909,6 @@ function DuelTrajectoryChart({
   seatA,
   seatB,
   history,
-  threshold,
   minRounds,
   maxRounds,
   endMode,
@@ -923,7 +917,6 @@ function DuelTrajectoryChart({
   seatA?: SeatInfo;
   seatB?: SeatInfo;
   history: HistoryRoundEntry[];
-  threshold: number;
   minRounds: number;
   maxRounds: number;
   endMode: string;
@@ -970,7 +963,6 @@ function DuelTrajectoryChart({
 
   const allVals = [
     0,
-    threshold > 0 ? threshold : 20,
     ...series.ptsA.map((p) => p.score),
     ...series.ptsB.map((p) => p.score),
   ];
@@ -1079,15 +1071,16 @@ function DuelTrajectoryChart({
                   y1={y}
                   x2={W - padR}
                   y2={y}
-                  stroke={isZero ? "#CFCBBF" : "#ECEAE0"}
-                  strokeWidth={isZero ? 1.1 : 0.9}
+                  stroke={isZero ? "#BDB8AA" : "#ECEAE0"}
+                  strokeWidth={isZero ? 1.25 : 0.9}
                 />
                 <text
                   x={padL - 6}
                   y={y + 3.5}
                   textAnchor="end"
                   fontSize="9.5"
-                  fill="#9C9A92"
+                  fill={isZero ? "#6B6A64" : "#9C9A92"}
+                  fontWeight={isZero ? "600" : "400"}
                   className="mono"
                 >
                   {v}
@@ -1095,42 +1088,6 @@ function DuelTrajectoryChart({
               </g>
             );
           })}
-
-          {/* Survival Pass Threshold Dashed Line */}
-          {threshold > 0 && (
-            <g>
-              <line
-                x1={padL}
-                y1={yOf(threshold)}
-                x2={W - padR}
-                y2={yOf(threshold)}
-                stroke={TB_COLORS.amber}
-                strokeWidth="1.4"
-                strokeDasharray="4 3"
-              />
-              <rect
-                x={W - padR - 64}
-                y={yOf(threshold) - 14}
-                width="64"
-                height="13"
-                rx="3"
-                fill={TB_COLORS.amberBg}
-                stroke={TB_COLORS.amberBorder}
-                strokeWidth="0.8"
-              />
-              <text
-                x={W - padR - 32}
-                y={yOf(threshold) - 4.8}
-                textAnchor="middle"
-                fontSize="8.8"
-                fontWeight="600"
-                fill={TB_COLORS.amber}
-                className="mono"
-              >
-                及格线 {threshold}
-              </text>
-            </g>
-          )}
 
           {/* X-Axis Round Ticks */}
           {Array.from({ length: maxX + 1 }, (_, r) => {
@@ -1266,10 +1223,11 @@ function DuelChoiceStrip({
   if (history.length === 0) {
     return (
       <div className="row between" style={{ fontSize: 11.5, color: "var(--tx-2)", minHeight: 38 }}>
-        <span>第 {currentRound} 轮正在进行，首轮开牌后将在此记录每轮「信 / 背 / ×2 / 噪」轨迹。</span>
-        <span className="row" style={{ gap: 8, flex: "none" }}>
+        <span>第 {currentRound} 轮正在进行，首轮开牌后将在此记录每轮「信 / 背 / 反 / ×2 / 噪」轨迹。</span>
+        <span className="row" style={{ gap: 6, flex: "none" }}>
           <TokenChip choice="trust" />
           <TokenChip choice="betray" />
+          <TokenChip choice="counter" />
         </span>
       </div>
     );
@@ -1352,10 +1310,29 @@ function TokenChip({
 }) {
   const isTrust = choice === "trust";
   const isBetray = choice === "betray";
-  const bg = isTrust ? TB_COLORS.trustBg : isBetray ? TB_COLORS.betrayBg : "var(--bg-1)";
-  const bd = isTrust ? TB_COLORS.trustBorder : isBetray ? TB_COLORS.betrayBorder : "var(--line-2)";
-  const fg = isTrust ? TB_COLORS.trust : isBetray ? TB_COLORS.betray : "var(--tx-2)";
-  const label = isTrust ? "信" : isBetray ? "背" : "?";
+  const isCounter = choice === "counter";
+  const bg = isTrust
+    ? TB_COLORS.trustBg
+    : isBetray
+      ? TB_COLORS.betrayBg
+      : isCounter
+        ? TB_COLORS.infoBg
+        : "var(--bg-1)";
+  const bd = isTrust
+    ? TB_COLORS.trustBorder
+    : isBetray
+      ? TB_COLORS.betrayBorder
+      : isCounter
+        ? TB_COLORS.infoBorder
+        : "var(--line-2)";
+  const fg = isTrust
+    ? TB_COLORS.trust
+    : isBetray
+      ? TB_COLORS.betray
+      : isCounter
+        ? TB_COLORS.info
+        : "var(--tx-2)";
+  const label = isTrust ? "信" : isBetray ? "背" : isCounter ? "反" : "?";
 
   return (
     <span
@@ -1417,7 +1394,6 @@ function TournamentBoard({
   const pb = view.public_board ?? {};
   const phase = String(view.phase_id ?? pb.phase_id ?? "");
   const round = Number(pb.round ?? view.round_no ?? 1) || 1;
-  const threshold = getPassThreshold(view);
   const currentPairs: [string, string][] = Array.isArray(pb.current_pairs) ? pb.current_pairs : [];
   const byeSeat: string | null = pb.bye_seat ?? null;
   const seatMap = useMemo(() => new Map(seats.map((s) => [s.seat_id, s])), [seats]);
@@ -1431,12 +1407,18 @@ function TournamentBoard({
     });
   }, [orderedSeats, view]);
 
-  const maxBarScore = useMemo(() => {
+  const { minBarScore, maxBarScore } = useMemo(() => {
     const scores = rankedSeats.map((s) => getScore(view, s.seat_id));
-    return Math.max(threshold > 0 ? Math.round(threshold * 1.25) : 30, ...scores, 20);
-  }, [rankedSeats, view, threshold]);
+    const minSc = Math.min(0, ...scores);
+    const maxSc = Math.max(20, ...scores);
+    return {
+      minBarScore: minSc < 0 ? Math.floor((minSc - 5) / 10) * 10 : 0,
+      maxBarScore: Math.max(20, Math.ceil((maxSc + 5) / 10) * 10),
+    };
+  }, [rankedSeats, view]);
 
-  const thresholdPct = threshold > 0 ? Math.min(92, Math.max(12, (threshold / maxBarScore) * 100)) : 0;
+  const barSpan = Math.max(10, maxBarScore - minBarScore);
+  const zeroPct = minBarScore < 0 ? ((-minBarScore) / barSpan) * 100 : 0;
 
   return (
     <div
@@ -1448,7 +1430,7 @@ function TournamentBoard({
         padding: compact ? "6px 6px 4px" : "8px 10px 6px",
       }}
     >
-      {/* Top Tier: Ranked Leaderboard with Shared Survival Threshold Line */}
+      {/* Top Tier: Ranked Leaderboard (Supports Positive & Negative Scores) */}
       <div
         style={{
           flex: "none",
@@ -1462,32 +1444,31 @@ function TournamentBoard({
           <span className="serif" style={{ fontSize: 13, fontWeight: 600 }}>
             积分排行榜
           </span>
-          {threshold > 0 && (
-            <span
-              className="mono"
-              style={{
-                fontSize: 10.5,
-                fontWeight: 600,
-                color: TB_COLORS.amber,
-                padding: "1px 7px",
-                borderRadius: 999,
-                background: TB_COLORS.amberBg,
-                border: `1px solid ${TB_COLORS.amberBorder}`,
-              }}
-            >
-              及格生存线 {threshold} 分
-            </span>
-          )}
+          <span
+            className="mono"
+            style={{
+              fontSize: 10.5,
+              fontWeight: 600,
+              color: "var(--tx-2)",
+              padding: "1px 7px",
+              borderRadius: 999,
+              background: "var(--bg-1)",
+              border: "1px solid var(--line)",
+            }}
+          >
+            最高分胜出 · 允许负分
+          </span>
         </div>
 
         <div className="col" style={{ gap: 6 }}>
           {rankedSeats.map((s, idx) => {
             const sc = getScore(view, s.seat_id);
             const chips = getChipsLeft(view, s.seat_id);
-            const passed = threshold > 0 && sc >= threshold;
             const trustCnt = Number(pb.trust_counts?.[s.seat_id] ?? 0);
             const betrayCnt = Number(pb.betray_counts?.[s.seat_id] ?? 0);
-            const barPct = Math.max(0, Math.min(100, (Math.max(0, sc) / maxBarScore) * 100));
+            const counterCnt = Number(pb.counter_counts?.[s.seat_id] ?? 0);
+            const barLeftPct = sc >= 0 ? zeroPct : Math.max(0, zeroPct - (Math.abs(sc) / barSpan) * 100);
+            const barWidthPct = Math.min(100 - barLeftPct, (Math.abs(sc) / barSpan) * 100);
             const isPinned = focusSeat === s.seat_id;
             const isSpot = spotlightSeats.includes(s.seat_id);
             const win = winners.has(s.seat_id);
@@ -1504,7 +1485,7 @@ function TournamentBoard({
                   padding: "5px 8px",
                   cursor: "pointer",
                   display: "grid",
-                  gridTemplateColumns: "20px minmax(88px, 128px) minmax(0, 1fr) 56px 52px",
+                  gridTemplateColumns: "20px minmax(88px, 128px) minmax(0, 1fr) 56px 64px",
                   alignItems: "center",
                   gap: 8,
                   textAlign: "left",
@@ -1529,30 +1510,41 @@ function TournamentBoard({
                   {speakingSeat === s.seat_id && <SpeakingWave color={s.avatar_color} />}
                 </div>
 
-                {/* Horizontal Bar with Shared Vertical Dashed Threshold Marker */}
+                {/* Bidirectional Horizontal Bar around Zero Baseline */}
                 <div style={{ position: "relative", height: 14, display: "flex", alignItems: "center" }}>
-                  <div style={{ width: "100%", height: 6, borderRadius: 4, background: "var(--bg-2)", overflow: "hidden" }}>
+                  <div
+                    style={{
+                      position: "relative",
+                      width: "100%",
+                      height: 6,
+                      borderRadius: 4,
+                      background: "var(--bg-2)",
+                      overflow: "hidden",
+                    }}
+                  >
                     <motion.div
                       style={{
-                        height: "100%",
+                        position: "absolute",
+                        top: 0,
+                        bottom: 0,
                         borderRadius: 4,
-                        background: passed ? TB_COLORS.trust : s.avatar_color,
+                        background: sc < 0 ? TB_COLORS.betray : win ? TB_COLORS.trust : s.avatar_color,
                       }}
-                      initial={{ width: "0%" }}
-                      animate={{ width: `${barPct}%` }}
+                      initial={{ left: `${zeroPct}%`, width: "0%" }}
+                      animate={{ left: `${barLeftPct}%`, width: `${barWidthPct}%` }}
                       transition={spring.fluid}
                     />
                   </div>
-                  {threshold > 0 && (
+                  {minBarScore < 0 && (
                     <div
-                      title={`及格线 ${threshold} 分`}
+                      title="0 分基准线"
                       style={{
                         position: "absolute",
-                        left: `${thresholdPct}%`,
-                        top: 0,
-                        bottom: 0,
+                        left: `${zeroPct}%`,
+                        top: 1,
+                        bottom: 1,
                         width: 0,
-                        borderLeft: `1.5px dashed ${TB_COLORS.amber}`,
+                        borderLeft: "1.2px solid #BDB8AA",
                         pointerEvents: "none",
                       }}
                     />
@@ -1565,19 +1557,19 @@ function TournamentBoard({
                     size={14}
                     style={{
                       fontWeight: 700,
-                      color: passed ? TB_COLORS.trust : sc < 0 ? TB_COLORS.betray : "var(--tx-0)",
+                      color: win && sc >= 0 ? TB_COLORS.trust : sc < 0 ? TB_COLORS.betray : "var(--tx-0)",
                     }}
                   />
-                  {win ? (
-                    <span style={{ fontSize: 10, color: TB_COLORS.clayDeep, fontWeight: 700 }}>胜</span>
-                  ) : passed ? (
-                    <span style={{ fontSize: 10, color: TB_COLORS.trust, fontWeight: 700 }}>过</span>
-                  ) : null}
+                  {win && <span style={{ fontSize: 10, color: TB_COLORS.clayDeep, fontWeight: 700 }}>胜</span>}
                 </div>
 
-                <div className="row mono muted" style={{ justifyContent: "flex-end", gap: 4, fontSize: 10 }}>
+                <div
+                  className="row mono muted"
+                  style={{ justifyContent: "flex-end", gap: 4, fontSize: 10 }}
+                  title="信任 / 背叛 / 反制 次数"
+                >
                   <span>
-                    {trustCnt}/{betrayCnt}
+                    {trustCnt}/{betrayCnt}/{counterCnt}
                   </span>
                   {chips > 0 && (
                     <span style={{ color: TB_COLORS.amber, fontWeight: 700 }}>×{chips}</span>
@@ -1650,7 +1642,7 @@ function TournamentBoard({
                         style={{
                           fontSize: 10.5,
                           fontWeight: 700,
-                          color: ch === "trust" ? TB_COLORS.trust : TB_COLORS.betray,
+                          color: CHOICE_META[ch]?.color ?? "var(--tx-1)",
                         }}
                       >
                         {CHOICE_META[ch]?.zh ?? ch}

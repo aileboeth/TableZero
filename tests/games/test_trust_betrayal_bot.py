@@ -48,7 +48,7 @@ NEGOTIATE_SCHEMA: dict[str, Any] = {
     "required": ["message", "declared_intent"],
     "properties": {
         "message": {"type": "string", "minLength": 1, "maxLength": 240},
-        "declared_intent": {"type": "string", "enum": ["trust", "betray", "undecided"]},
+        "declared_intent": {"type": "string", "enum": ["trust", "betray", "counter", "undecided"]},
     },
 }
 
@@ -56,7 +56,7 @@ CHOOSE_SCHEMA_WITH_CHIP: dict[str, Any] = {
     "type": "object",
     "required": ["choice", "use_double_stake"],
     "properties": {
-        "choice": {"type": "string", "enum": ["trust", "betray"]},
+        "choice": {"type": "string", "enum": ["trust", "betray", "counter"]},
         "use_double_stake": {"type": "boolean"},
     },
 }
@@ -65,7 +65,7 @@ CHOOSE_SCHEMA_NO_CHIP: dict[str, Any] = {
     "type": "object",
     "required": ["choice", "use_double_stake"],
     "properties": {
-        "choice": {"type": "string", "enum": ["trust", "betray"]},
+        "choice": {"type": "string", "enum": ["trust", "betray", "counter"]},
         "use_double_stake": {"type": "boolean", "const": False},
     },
 }
@@ -95,7 +95,6 @@ def _make_packet(
         "end_mode": "fog_horizon",
         "min_rounds": 6,
         "max_rounds": 12,
-        "pass_threshold": 55,
         "enable_signal_noise": False,
         "sudden_death_last_round": False,
         "seat_order": ["seat_1", "seat_2"],
@@ -103,6 +102,7 @@ def _make_packet(
         "chips_left": {"seat_1": 2, "seat_2": 2},
         "trust_counts": {"seat_1": 0, "seat_2": 0},
         "betray_counts": {"seat_1": 0, "seat_2": 0},
+        "counter_counts": {"seat_1": 0, "seat_2": 0},
         "trust_streaks": {"seat_1": 0, "seat_2": 0},
         "current_pairs": [["seat_1", "seat_2"]],
         "negotiations": [],
@@ -182,7 +182,7 @@ def _assert_valid_mental_model(mm: dict[str, Any] | None, expected_other: str = 
     assert expected_other in pred
     for sid, mv in pred.items():
         assert isinstance(sid, str)
-        assert mv in ("trust", "betray", "uncertain")
+        assert mv in ("trust", "betray", "counter", "uncertain")
     assert isinstance(mm.get("strategy_note"), str) and len(mm["strategy_note"].strip()) > 0
     assert set(mm.keys()) <= {"trust_map", "predicted_move", "strategy_note"}
 
@@ -231,7 +231,7 @@ def test_all_five_archetypes_valid_across_phases_chips_and_effects(archetype: st
     assert sub_neg.action_type == "negotiate_speak"
     msg = sub_neg.payload["message"]
     assert isinstance(msg, str) and 1 <= len(msg) <= 240
-    assert sub_neg.payload["declared_intent"] in ("trust", "betray", "undecided")
+    assert sub_neg.payload["declared_intent"] in ("trust", "betray", "counter", "undecided")
     assert sub_neg.inner_thought and ARCHETYPE_LABELS_ZH[archetype] in sub_neg.inner_thought
     _assert_valid_mental_model(sub_neg.mental_model)
 
@@ -250,7 +250,7 @@ def test_all_five_archetypes_valid_across_phases_chips_and_effects(archetype: st
     sub_c1 = brain.decide(pkt_choose_chips)
     assert sub_c1 is not None
     assert sub_c1.action_type == "commit_choice"
-    assert sub_c1.payload["choice"] in ("trust", "betray")
+    assert sub_c1.payload["choice"] in ("trust", "betray", "counter")
     assert isinstance(sub_c1.payload["use_double_stake"], bool)
     assert sub_c1.inner_thought
     _assert_valid_mental_model(sub_c1.mental_model)
@@ -273,7 +273,7 @@ def test_all_five_archetypes_valid_across_phases_chips_and_effects(archetype: st
     )
     sub_c0 = brain.decide(pkt_choose_zero)
     assert sub_c0 is not None
-    assert sub_c0.payload["choice"] in ("trust", "betray")
+    assert sub_c0.payload["choice"] in ("trust", "betray", "counter")
     assert sub_c0.payload["use_double_stake"] is False
 
     # 4. Choose phase when schema restricts `use_double_stake` to `const: False` even with chips > 0
@@ -311,7 +311,7 @@ def test_all_five_archetypes_valid_across_phases_chips_and_effects(archetype: st
     )
     sub_sd = brain.decide(pkt_sd)
     assert sub_sd is not None
-    assert sub_sd.payload["choice"] in ("trust", "betray")
+    assert sub_sd.payload["choice"] in ("trust", "betray", "counter")
     assert sub_sd.inner_thought and ("终局" in sub_sd.inner_thought or "最后" in sub_sd.inner_thought)
     _assert_valid_mental_model(sub_sd.mental_model)
 
@@ -360,7 +360,7 @@ def test_all_five_archetypes_valid_across_phases_chips_and_effects(archetype: st
 # ============================================================================
 
 
-def test_tit_for_tat_mirrors_doubles_below_threshold_and_stabs_safely_at_sudden_death() -> None:
+def test_tit_for_tat_counters_betrayal_punishes_counter_and_adapts_at_sudden_death() -> None:
     brain = TrustBetrayalBotBrain(seat_id="seat_1", match_id="m_tft_logic", archetype="tit_for_tat")
 
     # Round 1: starts with Trust, holds chip
@@ -369,7 +369,7 @@ def test_tit_for_tat_mirrors_doubles_below_threshold_and_stabs_safely_at_sudden_
     assert s1 is not None
     assert s1.payload == {"choice": "trust", "use_double_stake": False}
 
-    # Round 3: opponent trusted twice (streak >= 2) and we are below pass_threshold -> Trust + x2 chip!
+    # Round 3: opponent trusted twice (streak >= 2) while tied -> Trust + x2 chip!
     hist_2_trusts = [
         {
             "round": 1,
@@ -395,7 +395,7 @@ def test_tit_for_tat_mirrors_doubles_below_threshold_and_stabs_safely_at_sudden_
     assert s3 is not None
     assert s3.payload == {"choice": "trust", "use_double_stake": True}
 
-    # Round 4: opponent betrayed in Round 3 -> mirrors with Betray (no chip wasted)
+    # Round 4: opponent betrayed in Round 3 and leads -> springs Counter (+15/-15) + x2 comeback!
     hist_betrayed = hist_2_trusts + [
         {
             "round": 3,
@@ -411,27 +411,45 @@ def test_tit_for_tat_mirrors_doubles_below_threshold_and_stabs_safely_at_sudden_
     )
     s4 = brain.decide(pkt_r4)
     assert s4 is not None
-    assert s4.payload == {"choice": "betray", "use_double_stake": False}
+    assert s4.payload == {"choice": "counter", "use_double_stake": True}
 
-    # Sudden death last round while safely above pass_threshold -> endgame backstab!
+    # Opponent played counter last round -> Trust cleanly beats Counter (+10/-10)!
+    hist_countered = hist_2_trusts + [
+        {
+            "round": 3,
+            "pairs": [{"seat_a": "seat_1", "seat_b": "seat_2", "effective_a": "trust", "effective_b": "counter", "delta_a": 10, "delta_b": -10, "multiplier": 1, "double_a": False, "double_b": False, "fogged": False}],
+        }
+    ]
+    pkt_vs_counter = _make_packet(
+        seat_id="seat_1",
+        phase_id="choose",
+        round_no=4,
+        public_board={"scores": {"seat_1": 30, "seat_2": 10}, "round_history": hist_countered},
+        private_state={"score": 30, "chips_left": 1},
+    )
+    s_vc = brain.decide(pkt_vs_counter)
+    assert s_vc is not None
+    assert s_vc.payload["choice"] == "trust"
+
+    # Sudden death last round when trailing vs trusting opponent -> comeback Betray!
     pkt_sd = _make_packet(
         seat_id="seat_1",
         phase_id="choose",
         round_no=7,
         public_board={
             "sudden_death_last_round": True,
-            "scores": {"seat_1": 65, "seat_2": 60},
+            "scores": {"seat_1": 55, "seat_2": 60},
             "trust_streaks": {"seat_1": 2, "seat_2": 2},
             "round_history": hist_2_trusts,
         },
-        private_state={"score": 65, "chips_left": 1},
+        private_state={"score": 55, "chips_left": 1},
     )
     s_sd = brain.decide(pkt_sd)
     assert s_sd is not None
     assert s_sd.payload["choice"] == "betray"
 
 
-def test_generous_tft_forgives_single_betrayal_under_noise_and_retaliates_on_second() -> None:
+def test_generous_tft_forgives_single_betrayal_under_noise_and_counters_on_second() -> None:
     brain = TrustBetrayalBotBrain(seat_id="seat_1", match_id="m_gtft_logic", archetype="generous_tft")
 
     one_betray = [
@@ -463,7 +481,7 @@ def test_generous_tft_forgives_single_betrayal_under_noise_and_retaliates_on_sec
     assert sub_c1 is not None
     assert sub_c1.payload["choice"] == "trust"
 
-    # Betrayed a SECOND time -> retaliates!
+    # Betrayed a SECOND time -> springs Counter (+15/-15) instead of trading -5/-5!
     two_betrays = one_betray + [
         {
             "round": 2,
@@ -479,10 +497,10 @@ def test_generous_tft_forgives_single_betrayal_under_noise_and_retaliates_on_sec
     )
     sub_c2 = brain.decide(pkt_retaliate)
     assert sub_c2 is not None
-    assert sub_c2.payload["choice"] == "betray"
+    assert sub_c2.payload["choice"] == "counter"
 
 
-def test_opportunist_sweet_talks_then_executes_double_stake_backstab() -> None:
+def test_opportunist_sweet_talks_backstabs_then_pivots_to_trust_vs_expected_counter() -> None:
     brain = TrustBetrayalBotBrain(seat_id="seat_1", match_id="m_opp_logic", archetype="opportunist")
 
     # Round 1: cooperates early to build trust
@@ -505,7 +523,7 @@ def test_opportunist_sweet_talks_then_executes_double_stake_backstab() -> None:
         "trust_streaks": {"seat_1": 3, "seat_2": 3},
         "round_history": hist_3,
         "negotiations": [
-            {"round": 4, "pair_idx": 0, "seat_id": "seat_2", "opponent_id": "seat_1", "message": "继续合作过线！", "declared_intent": "trust"}
+            {"round": 4, "pair_idx": 0, "seat_id": "seat_2", "opponent_id": "seat_1", "message": "继续互信共赢！", "declared_intent": "trust"}
         ],
     }
 
@@ -521,15 +539,34 @@ def test_opportunist_sweet_talks_then_executes_double_stake_backstab() -> None:
     assert sub_choose.payload == {"choice": "betray", "use_double_stake": True}
     assert sub_choose.inner_thought and "暗藏杀机" in sub_choose.inner_thought
 
+    # Round 5: right after betraying seat_2, predicts seat_2 will spring Counter -> pivots to Trust (+10/-10)!
+    hist_4 = hist_3 + [
+        {
+            "round": 4,
+            "pairs": [{"seat_a": "seat_1", "seat_b": "seat_2", "effective_a": "betray", "effective_b": "trust", "delta_a": 40, "delta_b": -20, "multiplier": 2, "double_a": True, "double_b": False, "fogged": False}],
+        }
+    ]
+    pkt_r5 = _make_packet(
+        seat_id="seat_1",
+        phase_id="choose",
+        round_no=5,
+        public_board={"scores": {"seat_1": 70, "seat_2": 10}, "round_history": hist_4},
+        private_state={"score": 70, "chips_left": 1},
+    )
+    sub_r5 = brain.decide(pkt_r5)
+    assert sub_r5 is not None
+    assert sub_r5.payload["choice"] == "trust"
+    assert sub_r5.mental_model["predicted_move"]["seat_2"] == "counter"
 
-def test_grim_trigger_punishes_betrayal_and_accepts_mutual_failure_truce() -> None:
+
+def test_grim_trigger_holds_grudge_with_counter_and_outreads_counter_threat() -> None:
     brain = TrustBetrayalBotBrain(seat_id="seat_1", match_id="m_grim_logic", archetype="grim_trigger")
 
     # Loyal cooperator initially
     pkt_r1 = _make_packet(seat_id="seat_1", phase_id="choose", round_no=1)
     assert brain.decide(pkt_r1).payload["choice"] == "trust"  # type: ignore[union-attr]
 
-    # Triggered by a single non-noise betrayal -> punishes when above threshold
+    # Triggered by a single non-noise betrayal -> sets grudge & springs Counter vs betrayer!
     betrayed_hist = [
         {
             "round": 1,
@@ -539,38 +576,36 @@ def test_grim_trigger_punishes_betrayal_and_accepts_mutual_failure_truce() -> No
     pkt_punish = _make_packet(
         seat_id="seat_1",
         phase_id="choose",
-        round_no=5,
-        public_board={"scores": {"seat_1": 60, "seat_2": 60}, "round_history": betrayed_hist},
-        private_state={"score": 60, "chips_left": 2},
+        round_no=2,
+        public_board={"scores": {"seat_1": -10, "seat_2": 20}, "round_history": betrayed_hist},
+        private_state={"score": -10, "chips_left": 2},
     )
     sub_punish = brain.decide(pkt_punish)
     assert sub_punish is not None
-    assert sub_punish.payload["choice"] == "betray"
+    assert sub_punish.payload["choice"] == "counter"
     assert "seat_2" in brain.grudges
 
-    # Facing mutual failure (< pass_threshold) when opponent offers trust -> grudging truce without double chip!
-    pkt_truce = _make_packet(
+    # If the traitor openly threatens Counter -> out-reads Counter with Trust (+10/-10)!
+    pkt_outread = _make_packet(
         seat_id="seat_1",
         phase_id="choose",
-        round_no=5,
+        round_no=3,
         public_board={
-            "scores": {"seat_1": 25, "seat_2": 30},
-            "pass_threshold": 55,
+            "scores": {"seat_1": 5, "seat_2": 5},
             "round_history": betrayed_hist,
             "negotiations": [
-                {"round": 5, "pair_idx": 0, "seat_id": "seat_2", "opponent_id": "seat_1", "message": "停火一起过线吧！", "declared_intent": "trust"}
+                {"round": 3, "pair_idx": 0, "seat_id": "seat_2", "opponent_id": "seat_1", "message": "这轮我架反制抓你！", "declared_intent": "counter"}
             ],
         },
-        private_state={"score": 25, "chips_left": 2},
+        private_state={"score": 5, "chips_left": 1},
     )
-    sub_truce = brain.decide(pkt_truce)
-    assert sub_truce is not None
-    assert sub_truce.payload == {"choice": "trust", "use_double_stake": False}
-    assert sub_truce.inner_thought and "停火" in sub_truce.inner_thought
+    sub_outread = brain.decide(pkt_outread)
+    assert sub_outread is not None
+    assert sub_outread.payload == {"choice": "trust", "use_double_stake": False}
 
 
-def test_high_roller_aggressively_uses_double_stake_and_reacts_to_leaked_hints() -> None:
-    # 1. High roller slams double stake on high_stakes_round / trust_insurance
+def test_high_roller_aggressively_uses_double_stake_and_counters_leaked_betrayal() -> None:
+    # 1. High roller slams double stake on trust_insurance
     pkt_hr = _make_packet(
         seat_id="seat_1",
         phase_id="choose",
@@ -586,7 +621,7 @@ def test_high_roller_aggressively_uses_double_stake_and_reacts_to_leaked_hints()
     assert sub_hr is not None
     assert sub_hr.payload == {"choice": "trust", "use_double_stake": True}
 
-    # 2. Leaked hint revealing opponent betrayal overrides to self-defense without wasting chip
+    # 2. Hard leaked hint revealing opponent betrayal triggers Counter + ×2 ambush (+30/-30)!
     pkt_leak = _make_packet(
         seat_id="seat_1",
         phase_id="choose",
@@ -603,7 +638,7 @@ def test_high_roller_aggressively_uses_double_stake_and_reacts_to_leaked_hints()
     )
     sub_leak = decide_trust_betrayal_action(pkt_leak, archetype="high_roller")
     assert sub_leak is not None
-    assert sub_leak.payload == {"choice": "betray", "use_double_stake": False}
+    assert sub_leak.payload == {"choice": "counter", "use_double_stake": True}
     assert sub_leak.mental_model["predicted_move"]["seat_2"] == "betray"
 
 
