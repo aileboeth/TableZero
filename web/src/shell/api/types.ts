@@ -313,6 +313,15 @@ export interface LineupPreset {
   seats: LineupSeatTemplate[];
 }
 
+export interface ModelPreset {
+  id: string;
+  brand: string;
+  name: string;
+  description?: string;
+  updated_at?: string;
+  seat: LineupSeatTemplate;
+}
+
 export interface WsFrame<P = any> {
   frame_type:
     | "snapshot.full"

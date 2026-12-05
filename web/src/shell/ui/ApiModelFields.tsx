@@ -390,12 +390,17 @@ export function ApiModelFields({
         <input
           className="input mono"
           type="password"
-          placeholder="或直接粘贴 Key（只进内存）"
+          placeholder="或直接粘贴 Key（仅本次有效）"
           value={value.inline_key}
           onChange={(e) => onChange({ inline_key: e.target.value })}
           autoComplete="off"
         />
       </div>
+      {value.base_url.trim() && !isLoopbackBaseUrl(value.base_url) && !value.key_ref && !value.inline_key.trim() && (
+        <div style={{ fontSize: 11.5, color: "var(--warn)", lineHeight: 1.45 }}>
+          自定义接口地址未绑定密钥：开局将去读默认环境变量。建议点右上角「密钥库」永久存好 Key 后在上方下拉框绑定。
+        </div>
+      )}
 
       <div className="row" style={{ gap: 8 }}>
         <input

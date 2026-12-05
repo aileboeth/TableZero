@@ -1044,7 +1044,235 @@ def test_openapi_json_matches_live_app_schema(tmp_path: Path) -> None:
     for expected_path in (
         "/api/v1/god/lineups",
         "/api/v1/god/lineups/{lineup_id}",
+        "/api/v1/god/model-presets",
+        "/api/v1/god/model-presets/{preset_id}",
         "/api/v1/god/tts/config",
         "/api/v1/god/tts/speak",
     ):
         assert expected_path in snapshot_schema["paths"]
+
+
+# ============================================================================
+# 5. Permanent Local KeyVault & Per-Model Multi-Slot Presets
+# ============================================================================
+
+
+def test_key_vault_persists_locally_across_restarts_for_arbitrary_names(tmp_path: Path) -> None:
+    """Keys stored via POST /api/v1/god/keys persist by default to data/key_vault.json,
+    survive server restarts even for non-*_API_KEY names (e.g. 'yp', '中转站'),
+    while inline_api_key stays memory-only and env: non-*_API_KEY remains blocked.
+    """
+    god_token = "gt_keyvault_persist_test_0123456789abcdef"
+    data_dir = tmp_path / "data"
+    god_headers = {"X-God-Token": god_token}
+
+    # Session 1: store keys via REST API (default persist_local=True)
+    settings1 = load_settings(project_root=tmp_path, data_dir=data_dir, god_token=god_token)
+    reg1 = PluginRegistry()
+    reg1.discover()
+    app1 = create_app(settings=settings1, registry=reg1)
+
+    with TestClient(app1) as client1:
+        r1 = client1.post(
+            "/api/v1/god/keys",
+            headers=god_headers,
+            json={"key_name": "yp", "api_key": "sk-yp-permanent-secret-9988"},
+        )
+        assert r1.status_code == 200, r1.text
+        assert r1.json()["key_ref"] == "vault:yp"
+        assert r1.json()["persisted"] is True
+
+        r2 = client1.post(
+            "/api/v1/god/keys",
+            headers=god_headers,
+            json={"key_name": "百炼", "api_key": "sk-bailian-permanent-secret-7766"},
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["key_ref"] == "vault:百炼"
+
+        # Inline key passed during match creation MUST remain memory-only (never written to key_vault.json)
+        cr = client1.post(
+            "/api/v1/matches",
+            headers=god_headers,
+            json={
+                "game_id": "trust_betrayal",
+                "seats": [
+                    {
+                        "display_name": "A",
+                        "adapter_type": "api_hosted",
+                        "adapter_config": {
+                            "provider": "openai_compatible",
+                            "model": "gpt-test",
+                            "base_url": "https://example.invalid/v1",
+                            "inline_api_key": "sk-transient-inline-only-1122",
+                        },
+                    },
+                    {"display_name": "B", "adapter_type": "rule_bot"},
+                ],
+                "auto_start": False,
+            },
+        )
+        assert cr.status_code == 200, cr.text
+
+    vault_file = data_dir / "key_vault.json"
+    assert vault_file.is_file()
+    raw_vault = vault_file.read_text(encoding="utf-8")
+    assert "sk-yp-permanent-secret-9988" in raw_vault
+    assert "sk-bailian-permanent-secret-7766" in raw_vault
+    assert "sk-transient-inline-only-1122" not in raw_vault
+
+    # Session 2 (simulated server restart): keys auto-load from data/key_vault.json
+    settings2 = load_settings(project_root=tmp_path, data_dir=data_dir, god_token=god_token)
+    vault2 = KeyVault(settings=settings2)
+    assert vault2.get_key("vault:yp") == "sk-yp-permanent-secret-9988"
+    assert vault2.get_key("vault:百炼") == "sk-bailian-permanent-secret-7766"
+    # Security boundary still blocks env: prefix for non-*_API_KEY names!
+    assert vault2.get_key("env:yp") is None
+    assert vault2.get_key("vault:seat_1_inline") is None
+
+    reg2 = PluginRegistry()
+    reg2.discover()
+    app2 = create_app(settings=settings2, registry=reg2)
+    with TestClient(app2) as client2:
+        listed = client2.get("/api/v1/god/keys", headers=god_headers).json()["keys"]
+        by_ref = {item["key_ref"]: item for item in listed}
+        assert "vault:yp" in by_ref
+        assert by_ref["vault:yp"]["source"] == "local"
+        assert "vault:百炼" in by_ref
+        assert by_ref["vault:百炼"]["source"] == "local"
+
+        # Deleting removes from memory AND data/key_vault.json
+        d1 = client2.delete("/api/v1/god/keys/yp", headers=god_headers)
+        assert d1.status_code == 200 and d1.json()["deleted"] is True
+
+    # Session 3: deleted key stays gone, remaining key still present
+    vault3 = KeyVault(settings=load_settings(project_root=tmp_path, data_dir=data_dir))
+    assert vault3.get_key("vault:yp") is None
+    assert vault3.get_key("vault:百炼") == "sk-bailian-permanent-secret-7766"
+
+
+def test_model_presets_per_brand_crud_secret_stripping_and_corrupt_backup(tmp_path: Path) -> None:
+    """Per-model multi-slot templates persist under data/model_presets.json, group cleanly
+    by brand, allow multiple templates per brand, strip all raw secrets, and back up corrupt files.
+    """
+    from server.storage.presets_store import ModelPresetsStore
+
+    god_token = "gt_model_presets_test_0123456789abcdef"
+    settings = load_settings(data_dir=tmp_path / "data", god_token=god_token)
+    reg = PluginRegistry()
+    reg.discover()
+    app = create_app(settings=settings, registry=reg)
+    god_headers = {"X-God-Token": god_token}
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/god/model-presets").status_code == 401
+        assert client.get("/api/v1/god/model-presets", headers={"X-Seat-Token": "st_fake"}).status_code == 403
+        assert client.get("/api/v1/god/model-presets", headers=god_headers).json() == {"presets": []}
+
+        # Save TWO templates under 'gpt' and ONE under 'deepseek' (including forbidden raw secrets!)
+        r_gpt1 = client.post(
+            "/api/v1/god/model-presets",
+            headers=god_headers,
+            json={
+                "brand": "GPT",
+                "name": "中转·高思考",
+                "seat": {
+                    "display_name": "GPT",
+                    "avatar_color": "#10A37F",
+                    "adapter_type": "api_hosted",
+                    "provider": "openai_compatible",
+                    "model": "gpt-6-luna",
+                    "base_url": "https://ai.yp.mk/v1",
+                    "api_key_ref": "vault:yp",
+                    "reasoning_effort": "high",
+                    "total_turn_timeout_sec": 0,
+                    "api_key": "sk-MUST-NOT-BE-SAVED-1111",
+                    "inline_api_key": "sk-MUST-NOT-BE-SAVED-2222",
+                },
+            },
+        )
+        assert r_gpt1.status_code == 200, r_gpt1.text
+        gpt1 = r_gpt1.json()["preset"]
+        assert gpt1["brand"] == "gpt"
+        assert gpt1["seat"]["api_key_ref"] == "vault:yp"
+        assert "api_key" not in gpt1["seat"]
+        assert "inline_api_key" not in gpt1["seat"]
+
+        r_gpt2 = client.post(
+            "/api/v1/god/model-presets",
+            headers=god_headers,
+            json={
+                "brand": "gpt",
+                "name": "官方·极速",
+                "seat": {
+                    "display_name": "GPT",
+                    "avatar_color": "#10A37F",
+                    "adapter_type": "api_hosted",
+                    "provider": "openai_compatible",
+                    "model": "gpt-5-mini",
+                    "base_url": "",
+                    "api_key_ref": "vault:openai",
+                    "reasoning_effort": "none",
+                },
+            },
+        )
+        assert r_gpt2.status_code == 200, r_gpt2.text
+
+        r_ds = client.post(
+            "/api/v1/god/model-presets",
+            headers=god_headers,
+            json={
+                "brand": "deepseek",
+                "name": "百炼·Flash",
+                "seat": {
+                    "display_name": "DeepSeek",
+                    "avatar_color": "#4D6BFE",
+                    "adapter_type": "api_hosted",
+                    "provider": "openai_compatible",
+                    "model": "deepseek-v4.1-flash-1017",
+                    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    "api_key_ref": "vault:bailian",
+                    "reasoning_effort": "high",
+                },
+            },
+        )
+        assert r_ds.status_code == 200, r_ds.text
+
+        # All 3 listed; brand filter returns exact group
+        all_items = client.get("/api/v1/god/model-presets", headers=god_headers).json()["presets"]
+        assert len(all_items) == 3
+        gpt_items = client.get("/api/v1/god/model-presets?brand=gpt", headers=god_headers).json()["presets"]
+        assert len(gpt_items) == 2
+        assert {x["name"] for x in gpt_items} == {"中转·高思考", "官方·极速"}
+
+        # Disk file contains zero raw secrets
+        disk_raw = settings.model_presets_path.read_text(encoding="utf-8")
+        assert "sk-MUST-NOT-BE-SAVED-1111" not in disk_raw
+        assert "sk-MUST-NOT-BE-SAVED-2222" not in disk_raw
+        assert "vault:yp" in disk_raw
+
+        # Overwrite existing preset by id
+        r_upd = client.post(
+            "/api/v1/god/model-presets",
+            headers=god_headers,
+            json={
+                "id": gpt1["id"],
+                "brand": "gpt",
+                "name": "中转·高思考 v2",
+                "seat": {**gpt1["seat"], "reasoning_effort": "medium"},
+            },
+        )
+        assert r_upd.status_code == 200
+        assert r_upd.json()["preset"]["id"] == gpt1["id"]
+        assert r_upd.json()["preset"]["seat"]["reasoning_effort"] == "medium"
+
+        # Delete preset -> 200, second delete -> 404
+        assert client.delete(f"/api/v1/god/model-presets/{gpt1['id']}", headers=god_headers).status_code == 200
+        assert client.delete(f"/api/v1/god/model-presets/{gpt1['id']}", headers=god_headers).status_code == 404
+
+    # Corrupt file backup safety check
+    corrupt_path = tmp_path / "data" / "model_presets_corrupt.json"
+    corrupt_path.write_text("{BROKEN JSON", encoding="utf-8")
+    store = ModelPresetsStore(corrupt_path)
+    assert store.list_presets() == []
+    assert corrupt_path.with_name("model_presets_corrupt.json.corrupt").is_file()

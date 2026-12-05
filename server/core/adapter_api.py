@@ -87,7 +87,14 @@ class SeatAdapter(Protocol):
 class KeyVaultProtocol(Protocol):
     """In-memory + .env/.env.local BYOK API key vault (never writes keys to SQLite/JSONL)."""
 
-    def set_key(self, key_name: str, api_key: str, *, persist_env_local: bool = False) -> str:
+    def set_key(
+        self,
+        key_name: str,
+        api_key: str,
+        *,
+        persist_env_local: bool = False,
+        persist_local: bool = False,
+    ) -> str:
         """Store raw key and return masked preview (e.g. 'xai-****8a3f')."""
         ...
 

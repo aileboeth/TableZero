@@ -245,7 +245,7 @@ class RuleBotSeatAdapter:
         self._active_task = None
         self._active_turn_token = None
         current = asyncio.current_task()
-        # Never cancel/await ourselves or a task currently inside submit_action() -> post_lock!
+        # Never cancel/await ourselves or a task currently inside MatchActor callbacks (submit_action / on_adapter_error)!
         if task is not None and task is not current and not self._in_submit_action and not task.done():
             task.cancel()
             try:
@@ -323,11 +323,9 @@ class RuleBotSeatAdapter:
     async def on_match_resumed(self) -> None:
         if self._exited or self._state == SeatPresenceState.ELIMINATED:
             return
-        pkt = self._paused_packet
+        # Clear stale paused packet; MatchActor.resume() dispatches fresh TurnPackets via dispatch_turn_open().
         self._paused_packet = None
-        if pkt is not None:
-            await self.on_turn_open(pkt)
-        elif self._state == SeatPresenceState.PAUSED:
+        if self._state == SeatPresenceState.PAUSED:
             self._state = SeatPresenceState.READY
             await self._emit_presence()
 
@@ -431,27 +429,42 @@ class RuleBotSeatAdapter:
 
             # Should never reach here because plugin.default_action is in candidates
             if self._active_turn_token == my_token:
+                self._active_turn_token = None
+                if self._active_task is asyncio.current_task():
+                    self._active_task = None
+                self._thinking_since_ms = None
                 self._error_message = "RuleBot failed to submit any legal action."
                 self._state = SeatPresenceState.PAUSED
                 await self._emit_presence()
-                await self._callbacks.on_adapter_error(
-                    self.seat_id, ErrorCode.ERR_ILLEGAL_GAME_MOVE.value, self._error_message
-                )
+                self._in_submit_action = True
+                try:
+                    await self._callbacks.on_adapter_error(
+                        self.seat_id, ErrorCode.ERR_ILLEGAL_GAME_MOVE.value, self._error_message
+                    )
+                finally:
+                    self._in_submit_action = False
         except asyncio.CancelledError:
             if self._active_turn_token == my_token:
                 self._thinking_since_ms = None
             raise
         except Exception as exc:
             if self._active_turn_token == my_token:
+                self._active_turn_token = None
+                if self._active_task is asyncio.current_task():
+                    self._active_task = None
                 self._thinking_since_ms = None
                 self._error_message = str(exc)
                 if self._state != SeatPresenceState.ELIMINATED:
                     self._state = SeatPresenceState.PAUSED
                 await self._emit_presence()
                 if self._callbacks is not None:
-                    await self._callbacks.on_adapter_error(
-                        self.seat_id, ErrorCode.ERR_ILLEGAL_GAME_MOVE.value, str(exc)
-                    )
+                    self._in_submit_action = True
+                    try:
+                        await self._callbacks.on_adapter_error(
+                            self.seat_id, ErrorCode.ERR_ILLEGAL_GAME_MOVE.value, str(exc)
+                        )
+                    finally:
+                        self._in_submit_action = False
 
     def _build_candidate_submissions(self, packet: TurnPacket) -> list[ActionSubmission]:
         assert packet.turn_token is not None

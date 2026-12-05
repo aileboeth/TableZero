@@ -802,3 +802,176 @@ async def test_match_manager_evicts_idle_terminal_actors_safely_and_reloads_clea
         await mm.shutdown()
     finally:
         await store.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. API-hosted adapter error on start/resume never cancels SQLite save_match
+#    or drops `match.state_changed(paused)`, and idempotent pause self-heals WS
+# ---------------------------------------------------------------------------
+
+
+def test_api_hosted_missing_key_resume_repause_no_rollback_and_idempotent_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression: resuming a match whose api_hosted seats immediately fail with ERR_UNAUTHORIZED
+    must NOT double-dispatch on_turn_open, must NOT cancel `_pause_locked -> save_match()`,
+    must keep SQLite + events.jsonl + WS `match.state_changed` strictly in sync, and an
+    idempotent POST /god/pause while already paused must re-emit `match.state_changed(paused)`
+    without duplicating `core.match_paused` events.
+    """
+    import sqlite3
+
+    monkeypatch.delenv("TABLEZERO_MISSING_KEY_REGRESSION_TEST", raising=False)
+    god_token = "gt_resume_repause_race_0123456789abcdef"
+    settings = load_settings(data_dir=tmp_path / "data", god_token=god_token)
+    reg = PluginRegistry()
+    reg.register(_ActorFixesDummyPlugin())
+    app = create_app(settings=settings, registry=reg)
+    god_headers = {"X-God-Token": god_token}
+
+    def _read_db_status_and_seq(match_id: str) -> tuple[str, int]:
+        conn = sqlite3.connect(settings.db_path)
+        try:
+            row = conn.execute(
+                "SELECT status, last_event_seq FROM matches WHERE match_id = ?",
+                (match_id,),
+            ).fetchone()
+            assert row is not None
+            return str(row[0]), int(row[1])
+        finally:
+            conn.close()
+
+    def _read_jsonl_events(match_id: str) -> list[Any]:
+        return EventLogStore(settings.matches_dir).read_events(match_id, since_seq=0)
+
+    with TestClient(app) as client:
+        cr = client.post(
+            "/api/v1/matches",
+            headers=god_headers,
+            json={
+                "game_id": "actor_fixes_dummy",
+                "title": "API Resume Re-Pause Race Regression",
+                "seats": [
+                    {
+                        "seat_id": "seat_1",
+                        "display_name": "GPT",
+                        "adapter_type": "api_hosted",
+                        "api_profile": {
+                            "provider": "openai",
+                            "model": "gpt-test",
+                            "base_url": "https://example.invalid/v1",
+                            "api_key_ref": "env:TABLEZERO_MISSING_KEY_REGRESSION_TEST",
+                        },
+                    },
+                    {
+                        "seat_id": "seat_2",
+                        "display_name": "Qwen",
+                        "adapter_type": "api_hosted",
+                        "api_profile": {
+                            "provider": "openai",
+                            "model": "qwen-test",
+                            "base_url": "https://example.invalid/v1",
+                            "api_key_ref": "env:TABLEZERO_MISSING_KEY_REGRESSION_TEST",
+                        },
+                    },
+                ],
+                "auto_start": False,
+            },
+        )
+        assert cr.status_code == 200, cr.text
+        match_id = cr.json()["match"]["match_id"]
+
+        with client.websocket_connect(
+            f"/ws/matches/{match_id}?role=god&token={god_token}&last_seq=0"
+        ) as ws_god:
+            assert ws_god.receive_json()["frame_type"] == "snapshot.full"
+
+            # 1. Start match -> missing API key triggers immediate ERR_UNAUTHORIZED auto-pause
+            st = client.post(f"/api/v1/matches/{match_id}/start", headers=god_headers)
+            assert st.status_code == 200, st.text
+
+            start_frames = _drain_ws_frames_until(
+                ws_god,
+                lambda fs: any(
+                    f["frame_type"] == "match.state_changed"
+                    and f["payload"].get("status") == "paused"
+                    for f in fs
+                ),
+            )
+            assert any(
+                f["frame_type"] == "event.appended"
+                and f["payload"]["event"]["event_type"] == "core.match_paused"
+                for f in start_frames
+            )
+
+            events_after_start = _read_jsonl_events(match_id)
+            paused_count_after_start = sum(
+                1 for e in events_after_start if e.event_type == "core.match_paused"
+            )
+            assert paused_count_after_start == 1
+            db_status, db_seq = _read_db_status_and_seq(match_id)
+            assert db_status == "paused"
+            assert db_seq == events_after_start[-1].event_seq
+
+            # 2. Resume match -> must re-pause cleanly without double-dispatch cancellation!
+            res = client.post(f"/api/v1/matches/{match_id}/god/resume", headers=god_headers)
+            assert res.status_code == 200, res.text
+
+            resume_frames = _drain_ws_frames_until(
+                ws_god,
+                lambda fs: (
+                    any(
+                        f["frame_type"] == "match.state_changed"
+                        and f["payload"].get("status") == "running"
+                        for f in fs
+                    )
+                    and any(
+                        f["frame_type"] == "match.state_changed"
+                        and f["payload"].get("status") == "paused"
+                        for f in fs
+                    )
+                ),
+            )
+            state_statuses = [
+                f["payload"].get("status")
+                for f in resume_frames
+                if f["frame_type"] == "match.state_changed"
+            ]
+            assert state_statuses[0] == "running"
+            assert state_statuses[-1] == "paused"
+
+            events_after_resume = _read_jsonl_events(match_id)
+            paused_count_after_resume = sum(
+                1 for e in events_after_resume if e.event_type == "core.match_paused"
+            )
+            assert paused_count_after_resume == 2
+            db_status2, db_seq2 = _read_db_status_and_seq(match_id)
+            assert db_status2 == "paused"
+            assert db_seq2 == events_after_resume[-1].event_seq
+
+            # 3. Idempotent pause while already paused -> re-broadcasts paused state, no duplicate event
+            p2 = client.post(
+                f"/api/v1/matches/{match_id}/god/pause",
+                headers=god_headers,
+                json={"reason": "god"},
+            )
+            assert p2.status_code == 200, p2.text
+            assert p2.json()["match"]["status"] == "paused"
+
+            idempotent_frames = _drain_ws_frames_until(
+                ws_god,
+                lambda fs: any(
+                    f["frame_type"] == "match.state_changed"
+                    and f["payload"].get("status") == "paused"
+                    and f["payload"].get("reason") == "already_paused"
+                    for f in fs
+                ),
+            )
+            assert any(
+                f["frame_type"] == "match.state_changed"
+                and f["payload"].get("status") == "paused"
+                for f in idempotent_frames
+            )
+            events_after_idempotent = _read_jsonl_events(match_id)
+            assert len(events_after_idempotent) == len(events_after_resume)

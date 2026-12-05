@@ -7,7 +7,8 @@ import type { AdapterType, DomainEvent, MentalModel, Presence, SeatInfo, Thought
 import { ADAPTERS, STATUS } from "../constants";
 import { CostStrip, Danmaku, ObservePane } from "../panels/Feeds";
 import { GodConsole, GodQuickBar } from "../panels/GodConsole";
-import { useVaultKeys } from "../panels/KeysDialog";
+import { KeysButton, useVaultKeys } from "../panels/KeysDialog";
+import { brandMeta, useModelPresets } from "../api/modelPresets";
 import { PromptsDialog } from "../panels/PromptsDialog";
 import { SeatMenu, SeatRail } from "../panels/SeatRail";
 import { Timeline } from "../panels/Timeline";
@@ -817,6 +818,7 @@ function HandoffDialog({ seat, matchId, onClose }: { seat: SeatInfo | null; matc
     total_turn_timeout_sec: 0,
   });
   const { keys } = useVaultKeys(!!seat);
+  const { presets: modelPresets } = useModelPresets(!!seat);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ text: string; link?: string } | null>(null);
   const toast = useToast();
@@ -826,9 +828,61 @@ function HandoffDialog({ seat, matchId, onClose }: { seat: SeatInfo | null; matc
   }, [seat]);
   return (
     <Modal open={!!seat} onClose={onClose} title={`热切换 · ${seat?.display_name ?? ""}`} width={620}>
-      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
-        局中把这个座位交给另一种控制器，身份与局面保持不变。
-      </p>
+      <div className="row between" style={{ marginBottom: 10, gap: 8 }}>
+        <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+          局中把这个座位交给另一种控制器，身份与局面保持不变。
+        </p>
+        <KeysButton size="xs" />
+      </div>
+      {modelPresets.length > 0 && (
+        <div className="row wrap" style={{ gap: 5, marginBottom: 12, padding: "7px 9px", borderRadius: 10, background: "var(--surface-2)", border: "1px solid var(--line)" }}>
+          <span className="muted" style={{ fontSize: 11, fontWeight: 600, marginRight: 2 }}>
+            已存模型模板
+          </span>
+          {modelPresets.map((mp) => {
+            const bm = brandMeta(mp.brand);
+            return (
+              <button
+                key={mp.id}
+                type="button"
+                onClick={() => {
+                  const t = mp.seat;
+                  setType(t.adapter_type);
+                  setLabel(t.model_label ?? t.model ?? "");
+                  if (t.adapter_type === "api_hosted") {
+                    setApiCfg({
+                      provider: t.provider ?? "openai_compatible",
+                      model: t.model ?? "",
+                      base_url: t.base_url ?? "",
+                      key_ref: t.api_key_ref ?? "",
+                      inline_key: "",
+                      reasoning_effort: t.reasoning_effort ?? "default",
+                      total_turn_timeout_sec: t.total_turn_timeout_sec ?? 0,
+                    });
+                  }
+                  toast(`已填入 ${bm.display_name} 模板「${mp.name}」`);
+                }}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  border: "1px solid var(--line)",
+                  background: "#ffffff",
+                  borderRadius: 7,
+                  height: 22,
+                  padding: "0 7px",
+                  fontSize: 11.5,
+                  cursor: "pointer",
+                  color: "var(--tx-0)",
+                }}
+              >
+                <i className="dot" style={{ color: bm.color, width: 6, height: 6 }} />
+                {bm.display_name} · {mp.name}
+              </button>
+            );
+          })}
+        </div>
+      )}
       <div className="row wrap" style={{ gap: 6, marginBottom: 14 }}>
         {ADAPTERS.map((a) => (
           <Chip key={a.id} active={type === a.id} layoutGroup="handoff" onClick={() => setType(a.id)}>

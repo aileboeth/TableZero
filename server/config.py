@@ -110,6 +110,14 @@ class Settings(BaseModel):
         return self.resolved_data_dir / "lineup_presets.json"
 
     @property
+    def model_presets_path(self) -> Path:
+        return self.resolved_data_dir / "model_presets.json"
+
+    @property
+    def key_vault_path(self) -> Path:
+        return self.resolved_data_dir / "key_vault.json"
+
+    @property
     def tts_config_path(self) -> Path:
         return self.resolved_data_dir / "tts_config.json"
 

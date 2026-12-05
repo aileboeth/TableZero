@@ -39,7 +39,14 @@ class FallbackKeyVault:
         self._settings = settings
         self._memory: dict[str, str] = {}
 
-    def set_key(self, key_name: str, api_key: str, *, persist_env_local: bool = False) -> str:
+    def set_key(
+        self,
+        key_name: str,
+        api_key: str,
+        *,
+        persist_env_local: bool = False,
+        persist_local: bool = False,
+    ) -> str:
         self._memory[key_name] = api_key
         if persist_env_local:
             self._append_env_local(key_name, api_key)

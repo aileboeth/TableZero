@@ -28,7 +28,7 @@ from server.core.models import (
     GodInterventionRequest,
     utc_now,
 )
-from server.storage.presets_store import LineupPresetsStore
+from server.storage.presets_store import LineupPresetsStore, ModelPresetsStore
 
 router = APIRouter(prefix="/api/v1", tags=["god"])
 
@@ -78,6 +78,7 @@ class StoreKeyBody(BaseModel):
     key_ref: str | None = None
     key_name: str | None = None
     api_key: str = Field(repr=False)
+    persist_local: bool = True
     persist_env_local: bool = False
 
 
@@ -97,6 +98,14 @@ class UpsertLineupBody(BaseModel):
     seats: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class UpsertModelPresetBody(BaseModel):
+    id: str | None = None
+    brand: str = Field(min_length=1, max_length=32)
+    name: str = Field(min_length=1, max_length=60)
+    description: str | None = Field(default="", max_length=200)
+    seat: dict[str, Any] = Field(default_factory=dict)
+
+
 class TtsSpeakBody(BaseModel):
     text: str
     seat_id: str | None = None
@@ -107,6 +116,10 @@ class TtsSpeakBody(BaseModel):
 
 def _get_lineup_store(ctx: AppContext) -> LineupPresetsStore:
     return LineupPresetsStore(ctx.settings.lineup_presets_path)
+
+
+def _get_model_preset_store(ctx: AppContext) -> ModelPresetsStore:
+    return ModelPresetsStore(ctx.settings.model_presets_path)
 
 
 def _get_tts_bridge(ctx: AppContext, request: Request | None = None) -> TtsBridge:
@@ -136,8 +149,14 @@ async def store_api_key(
         raw_name,
         body.api_key.strip(),
         persist_env_local=body.persist_env_local,
+        persist_local=body.persist_local,
     )
-    return {"key_ref": f"vault:{raw_name}", "name": raw_name, "masked": masked}
+    return {
+        "key_ref": f"vault:{raw_name}",
+        "name": raw_name,
+        "masked": masked,
+        "persisted": bool(body.persist_local or body.persist_env_local),
+    }
 
 
 @router.get("/god/keys")
@@ -222,6 +241,51 @@ async def delete_lineup_preset(
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Lineup preset '{lineup_id}' not found.")
     return {"deleted": True, "id": lineup_id}
+
+
+# ------------------------------------------------------------------
+# Server-Persisted Per-Model Multi-Slot Templates (zero secret persistence)
+# ------------------------------------------------------------------
+
+
+@router.get("/god/model-presets")
+async def list_model_presets(
+    brand: str | None = Query(default=None),
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    store = _get_model_preset_store(ctx)
+    return {"presets": store.list_presets(brand=brand)}
+
+
+@router.post("/god/model-presets")
+async def upsert_model_preset(
+    body: UpsertModelPresetBody,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    store = _get_model_preset_store(ctx)
+    try:
+        preset = store.upsert_preset(
+            brand=body.brand,
+            name=body.name,
+            description=body.description or "",
+            seat=body.seat,
+            preset_id=body.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return {"preset": preset}
+
+
+@router.delete("/god/model-presets/{preset_id}")
+async def delete_model_preset(
+    preset_id: str,
+    ctx: AppContext = Depends(require_god),
+) -> dict[str, Any]:
+    store = _get_model_preset_store(ctx)
+    deleted = store.delete_preset(preset_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Model preset '{preset_id}' not found.")
+    return {"deleted": True, "id": preset_id}
 
 
 # ------------------------------------------------------------------

@@ -22,9 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import random
 import re
+import secrets
+import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,17 +151,106 @@ def _parse_env_file_simple(path: Path) -> dict[str, str]:
 
 
 class KeyVault:
-    """In-memory + .env.local/.env API key vault satisfying KeyVaultProtocol."""
+    """Persistent local (`data/key_vault.json`) + in-memory + `.env.local`/`.env` API key vault.
+
+    Secrets NEVER touch SQLite, JSONL event logs, or lineup/model template JSON files.
+    """
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings
+        self._lock = threading.Lock()
         self._memory_keys: dict[str, str] = {}
+        self._persisted_keys: dict[str, str] = {}
         self._env_file_cache: dict[str, str] = {}
         if settings is not None:
             self._env_file_cache.update(settings.env_file_values)
+            self._persisted_keys.update(self._load_local_vault_unlocked())
 
     def __repr__(self) -> str:
-        return f"KeyVault(in_memory={len(self._memory_keys)})"
+        return f"KeyVault(persisted={len(self._persisted_keys)}, in_memory={len(self._memory_keys)})"
+
+    def _vault_file_path(self) -> Path | None:
+        if self._settings is None:
+            return None
+        return self._settings.key_vault_path
+
+    def _backup_corrupt_vault_unlocked(self, path: Path, reason: str) -> None:
+        if not path.is_file():
+            return
+        candidate = path.with_name(f"{path.name}.corrupt")
+        if candidate.exists():
+            candidate = path.with_name(f"{path.name}.corrupt.{secrets.token_hex(3)}")
+        try:
+            os.replace(path, candidate)
+            logging.getLogger(__name__).warning(
+                "Corrupt key vault file '%s' (%s); backed up to '%s'.",
+                path,
+                reason,
+                candidate,
+            )
+        except OSError:
+            pass
+
+    def _load_local_vault_unlocked(self) -> dict[str, str]:
+        path = self._vault_file_path()
+        if path is None or not path.is_file():
+            return {}
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except OSError:
+            return {}
+        if not raw_text.strip():
+            return {}
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            self._backup_corrupt_vault_unlocked(path, f"invalid JSON: {exc}")
+            return {}
+        raw_map = data.get("keys") if isinstance(data, dict) else None
+        if not isinstance(raw_map, dict):
+            self._backup_corrupt_vault_unlocked(path, "missing 'keys' object")
+            return {}
+        out: dict[str, str] = {}
+        for k, v in raw_map.items():
+            if isinstance(k, str) and isinstance(v, str):
+                ck = k.strip()
+                cv = v.strip().replace("\r", "").replace("\n", "")
+                if ck and cv:
+                    out[ck] = cv
+        return out
+
+    def _save_local_vault_unlocked(self) -> None:
+        path = self._vault_file_path()
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "keys": dict(self._persisted_keys),
+        }
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=".key_vault.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_name, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _strip_ref_prefix(key_ref: str) -> tuple[str, str]:
@@ -174,17 +267,28 @@ class KeyVault:
     def mask_key(self, raw_key: str) -> str:
         return _mask_secret(raw_key)
 
-    def set_key(self, key_name: str, api_key: str, *, persist_env_local: bool = False) -> str:
+    def set_key(
+        self,
+        key_name: str,
+        api_key: str,
+        *,
+        persist_env_local: bool = False,
+        persist_local: bool = False,
+    ) -> str:
         _, normalized = self._strip_ref_prefix(key_name)
         if not normalized:
             raise ValueError("key_name must not be empty")
         clean_secret = api_key.strip().replace("\r", "").replace("\n", "")
         if not clean_secret:
             raise ValueError("api_key must not be empty")
-        self._memory_keys[normalized] = clean_secret
-        if persist_env_local and self._settings is not None:
-            self._write_env_local_entry(normalized, clean_secret)
-            self._env_file_cache[normalized] = clean_secret
+        with self._lock:
+            self._memory_keys[normalized] = clean_secret
+            if (persist_local or persist_env_local) and self._settings is not None:
+                self._persisted_keys[normalized] = clean_secret
+                self._save_local_vault_unlocked()
+            if persist_env_local and self._settings is not None:
+                self._write_env_local_entry(normalized, clean_secret)
+                self._env_file_cache[normalized] = clean_secret
         return self.mask_key(clean_secret)
 
     def _write_env_local_entry(self, key_name: str, value: str) -> None:
@@ -252,7 +356,7 @@ class KeyVault:
         return None
 
     def get_key(self, key_ref: str) -> str | None:
-        """Resolve key with priority: memory KeyVault > .env.local/.env > os.environ.
+        """Resolve key with priority: memory KeyVault > persisted local vault > .env.local/.env > os.environ.
 
         Environment and `.env` resolution strictly requires names ending with `_API_KEY`
         to prevent arbitrary environment variable exfiltration.
@@ -267,13 +371,20 @@ class KeyVault:
         if prefix == "env" and not upper.endswith("_API_KEY"):
             return None
 
-        # 1. In-memory vault (exact or case-insensitive)
-        if name in self._memory_keys and self._memory_keys[name]:
-            return self._memory_keys[name]
-        if upper in self._memory_keys and self._memory_keys[upper]:
-            return self._memory_keys[upper]
+        with self._lock:
+            # 1. In-memory vault (exact or case-insensitive)
+            if name in self._memory_keys and self._memory_keys[name]:
+                return self._memory_keys[name]
+            if upper in self._memory_keys and self._memory_keys[upper]:
+                return self._memory_keys[upper]
 
-        # 2 & 3. .env.local / .env / os.environ strictly restricted to *_API_KEY
+            # 2. Locally persisted vault (`data/key_vault.json`, survives restart for any key name)
+            if name in self._persisted_keys and self._persisted_keys[name]:
+                return self._persisted_keys[name]
+            if upper in self._persisted_keys and self._persisted_keys[upper]:
+                return self._persisted_keys[upper]
+
+        # 3 & 4. .env.local / .env / os.environ strictly restricted to *_API_KEY
         if not upper.endswith("_API_KEY"):
             return None
 
@@ -301,7 +412,12 @@ class KeyVault:
                     "masked": self.mask_key(val),
                 }
 
-        for k, val in self._env_file_cache.items():
+        with self._lock:
+            env_cache = dict(self._env_file_cache)
+            persisted = dict(self._persisted_keys)
+            mem_keys = dict(self._memory_keys)
+
+        for k, val in env_cache.items():
             if val and _is_allowed_env_key_name(k):
                 seen[k] = {
                     "ref": f"env:{k}",
@@ -310,13 +426,24 @@ class KeyVault:
                     "masked": self.mask_key(val),
                 }
 
-        for k, val in self._memory_keys.items():
+        for k, val in persisted.items():
             if val:
                 ref_prefix = "env" if (_is_allowed_env_key_name(k) and k.isupper()) else "vault"
                 seen[k] = {
                     "ref": f"{ref_prefix}:{k}",
                     "key_name": k,
-                    "source": "vault",
+                    "source": "local",
+                    "masked": self.mask_key(val),
+                }
+
+        for k, val in mem_keys.items():
+            if val:
+                ref_prefix = "env" if (_is_allowed_env_key_name(k) and k.isupper()) else "vault"
+                src = "local" if k in persisted else "vault"
+                seen[k] = {
+                    "ref": f"{ref_prefix}:{k}",
+                    "key_name": k,
+                    "source": src,
                     "masked": self.mask_key(val),
                 }
 
@@ -325,13 +452,18 @@ class KeyVault:
     def delete_key(self, key_name: str) -> bool:
         _, name = self._strip_ref_prefix(key_name)
         existed = False
-        if name in self._memory_keys:
-            del self._memory_keys[name]
-            existed = True
-        if name in self._env_file_cache:
-            del self._env_file_cache[name]
-        if self._remove_env_local_entry(name):
-            existed = True
+        with self._lock:
+            if name in self._memory_keys:
+                del self._memory_keys[name]
+                existed = True
+            if name in self._persisted_keys:
+                del self._persisted_keys[name]
+                self._save_local_vault_unlocked()
+                existed = True
+            if name in self._env_file_cache:
+                del self._env_file_cache[name]
+            if self._remove_env_local_entry(name):
+                existed = True
         return existed
 
 
@@ -744,7 +876,7 @@ class ApiHostedSeatAdapter:
         self._active_task = None
         self._active_turn_token = None
         current = asyncio.current_task()
-        # Never cancel/await ourselves or a task currently inside submit_action() -> post_lock!
+        # Never cancel/await ourselves or a task currently inside MatchActor callbacks (submit_action / on_adapter_error)!
         if task is not None and task is not current and not self._in_submit_action and not task.done():
             task.cancel()
             try:
@@ -843,11 +975,9 @@ class ApiHostedSeatAdapter:
     async def on_match_resumed(self) -> None:
         if self._exited or self._state == SeatPresenceState.ELIMINATED:
             return
-        pkt = self._paused_packet
+        # Clear stale paused packet; MatchActor.resume() dispatches fresh TurnPackets via dispatch_turn_open().
         self._paused_packet = None
-        if pkt is not None:
-            await self.on_turn_open(pkt)
-        elif self._state == SeatPresenceState.PAUSED:
+        if self._state == SeatPresenceState.PAUSED:
             self._state = SeatPresenceState.READY
             await self._emit_presence()
 
@@ -1244,13 +1374,19 @@ class ApiHostedSeatAdapter:
     async def _handle_fatal_error(self, packet: TurnPacket, error_code: str, message: str) -> None:
         self._paused_packet = packet
         self._active_turn_token = None
+        if self._active_task is asyncio.current_task():
+            self._active_task = None
         self._reset_stream_metrics()
         self._error_message = message
         if self._state != SeatPresenceState.ELIMINATED:
             self._state = SeatPresenceState.PAUSED
         await self._emit_presence()
         if self._callbacks is not None:
-            await self._callbacks.on_adapter_error(self.seat_id, error_code, message)
+            self._in_submit_action = True
+            try:
+                await self._callbacks.on_adapter_error(self.seat_id, error_code, message)
+            finally:
+                self._in_submit_action = False
 
     async def _report_usage(self, call_res: StreamCallResult) -> None:
         if self._callbacks is None:

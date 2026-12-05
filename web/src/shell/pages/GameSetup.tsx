@@ -2,10 +2,11 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, errorText } from "../api/client";
 import { useManifest } from "../api/hooks";
-import type { AdapterType, LineupPreset, LineupSeatTemplate, MatchSummary, SeatInfo, SeatPromptBundle } from "../api/types";
+import type { AdapterType, LineupPreset, LineupSeatTemplate, MatchSummary, ModelPreset, SeatInfo, SeatPromptBundle } from "../api/types";
+import { brandMeta, CUSTOM_BRAND_ID, useModelPresets } from "../api/modelPresets";
 import { ADAPTERS, BRAND_PRESETS, PALETTE, SEAT_NAMES, adapterMeta, botDelay, brandNameFromModel, isPlaceholderName, uniqueName, type BrandPreset } from "../constants";
 import { PromptsDialog } from "../panels/PromptsDialog";
-import { useVaultKeys } from "../panels/KeysDialog";
+import { KeysButton, useVaultKeys } from "../panels/KeysDialog";
 import { go, rememberSeatTokens } from "../router";
 import { getStage, type BotArchetypeOption } from "../stage/registry";
 import { Avatar, useToast } from "../ui/kit";
@@ -46,8 +47,10 @@ interface SeatDraft {
   total_turn_timeout_sec: number;
   archetype: string;
   voice_id: string | null;
-  /** brand chip currently applied (visual only) */
+  /** brand chip currently applied (visual + per-model preset group) */
   brand: string | null;
+  /** per-model saved template currently selected on this seat */
+  model_preset_id: string | null;
   /** name was set automatically → keep following the model as it is typed */
   autoName: boolean;
 }
@@ -56,6 +59,7 @@ let seatKey = 1;
 const draft = (i: number, t: AdapterType = "rule_bot"): SeatDraft => ({
   key: seatKey++,
   brand: null,
+  model_preset_id: null,
   autoName: true,
   display_name: SEAT_NAMES[i % SEAT_NAMES.length],
   avatar_color: PALETTE[i % PALETTE.length],
@@ -171,6 +175,7 @@ function templateToDraft(t: LineupSeatTemplate, idx: number): SeatDraft {
     archetype: (t.archetype ?? "").trim(),
     voice_id: t.voice_id ?? null,
     brand: t.brand ?? null,
+    model_preset_id: null,
     autoName: false,
   };
 }
@@ -281,6 +286,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
   const stage = getStage(gameId);
   const toast = useToast();
   const { keys } = useVaultKeys();
+  const { presets: modelPresets, byBrand: modelPresetsByBrand, savePreset: saveModelPreset, deletePreset: deleteModelPreset } = useModelPresets();
 
   const [presetId, setPresetId] = useState<string | null>(null);
   const [seats, setSeats] = useState<SeatDraft[]>(() => Array.from({ length: 6 }, (_, i) => draft(i)));
@@ -371,7 +377,54 @@ export function GameSetup({ gameId }: { gameId: string }) {
     );
   };
 
+  const applyModelPresetToSeat = (k: number, mp: ModelPreset, silent = false) => {
+    setActiveLineupId(null);
+    setSeats((cur) =>
+      cur.map((s) => {
+        if (s.key !== k) return s;
+        const t = mp.seat;
+        const taken = cur.filter((x) => x.key !== k).map((x) => x.display_name);
+        const bm = brandMeta(mp.brand);
+        const desiredName = (t.display_name ?? "").trim() || bm.display_name;
+        const adapter: AdapterType = VALID_ADAPTERS.includes(t.adapter_type) ? t.adapter_type : "rule_bot";
+        const provider: ApiProvider = t.provider && VALID_PROVIDERS.includes(t.provider) ? t.provider : "openai_compatible";
+        const effort: ReasoningEffort = t.reasoning_effort && VALID_EFFORTS.includes(t.reasoning_effort) ? t.reasoning_effort : "default";
+        const timeoutSec =
+          typeof t.total_turn_timeout_sec === "number" && Number.isFinite(t.total_turn_timeout_sec) && t.total_turn_timeout_sec >= 0
+            ? t.total_turn_timeout_sec
+            : 0;
+        return {
+          ...s,
+          brand: mp.brand,
+          model_preset_id: mp.id,
+          autoName: false,
+          display_name: uniqueName(desiredName, taken),
+          avatar_color: t.avatar_color || bm.color || s.avatar_color,
+          adapter_type: adapter,
+          model_label: t.model_label ?? "",
+          provider,
+          model: t.model ?? "",
+          base_url: t.base_url ?? "",
+          key_ref: t.api_key_ref ?? "",
+          inline_key: "",
+          reasoning_effort: effort,
+          total_turn_timeout_sec: timeoutSec,
+          archetype: (t.archetype ?? "").trim(),
+          voice_id: t.voice_id ?? s.voice_id,
+        };
+      }),
+    );
+    if (!silent) {
+      toast(`已切换 ${brandMeta(mp.brand).display_name} 模板「${mp.name}」`);
+    }
+  };
+
   const applyBrand = (k: number, b: BrandPreset) => {
+    const saved = modelPresetsByBrand(b.id);
+    if (saved.length > 0) {
+      applyModelPresetToSeat(k, saved[0]);
+      return;
+    }
     setActiveLineupId(null);
     setSeats((cur) =>
       cur.map((s) => {
@@ -380,6 +433,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
         return {
           ...s,
           brand: b.id,
+          model_preset_id: null,
           autoName: true,
           display_name: uniqueName(b.display_name, taken),
           avatar_color: b.color,
@@ -391,6 +445,11 @@ export function GameSetup({ gameId }: { gameId: string }) {
         };
       }),
     );
+  };
+
+  const selectCustomBrand = (k: number) => {
+    setActiveLineupId(null);
+    setSeats((cur) => cur.map((s) => (s.key === k ? { ...s, brand: CUSTOM_BRAND_ID, model_preset_id: null } : s)));
   };
 
   function resize(n: number) {
@@ -676,9 +735,12 @@ export function GameSetup({ gameId }: { gameId: string }) {
         <div style={{ maxWidth: 1180, margin: "0 auto", padding: "22px 28px 40px", position: "relative" }}>
           <div className="row between" style={{ marginBottom: 30 }}>
             <Btn onClick={() => go({ name: "lobby" })}>← 返回大厅</Btn>
-            <span className="pill mono">
-              {gameId} · v{m?.version}
-            </span>
+            <div className="row" style={{ gap: 10 }}>
+              <KeysButton size="sm" />
+              <span className="pill mono">
+                {gameId} · v{m?.version}
+              </span>
+            </div>
           </div>
 
           <motion.h1 layoutId={`game-title-${gameId}`} style={{ fontSize: "clamp(32px,4.4vw,52px)", margin: 0, fontWeight: 740, letterSpacing: "-0.02em", display: "inline-block" }}>
@@ -807,7 +869,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
               <div className="col" style={{ gap: 18 }}>
                 <Block
                   title="阵容方案模板"
-                  note="保存整桌 URL、模型与密钥绑定"
+                  note="可存多套整桌阵容；下方每个模型也可单独存多套模板"
                   right={
                     <div className="row" style={{ gap: 6 }}>
                       {lastLineup && lastLineup.seats.length > 0 && (
@@ -1092,6 +1154,20 @@ export function GameSetup({ gameId }: { gameId: string }) {
                             patch={(v) => patch(s.key, v)}
                             patchModel={(v) => patchModel(s.key, v)}
                             onBrand={(b) => applyBrand(s.key, b)}
+                            onCustomBrand={() => selectCustomBrand(s.key)}
+                            modelPresets={modelPresets}
+                            onApplyModelPreset={(mp) => applyModelPresetToSeat(s.key, mp)}
+                            onSaveModelPreset={async (args) => {
+                              const saved = await saveModelPreset(args);
+                              setSeats((cur) =>
+                                cur.map((seat) => (seat.key === s.key ? { ...seat, brand: saved.brand, model_preset_id: saved.id } : seat)),
+                              );
+                              return saved;
+                            }}
+                            onDeleteModelPreset={async (id) => {
+                              await deleteModelPreset(id);
+                              setSeats((cur) => cur.map((seat) => (seat.model_preset_id === id ? { ...seat, model_preset_id: null } : seat)));
+                            }}
                             vaultKeys={keys.map((k) => k.key_ref)}
                             botArchetypes={stage?.botArchetypes}
                           />
@@ -1190,6 +1266,11 @@ function SeatEditor({
   patch,
   patchModel,
   onBrand,
+  onCustomBrand,
+  modelPresets,
+  onApplyModelPreset,
+  onSaveModelPreset,
+  onDeleteModelPreset,
   vaultKeys,
   botArchetypes,
 }: {
@@ -1198,10 +1279,105 @@ function SeatEditor({
   patch: (v: Partial<SeatDraft>) => void;
   patchModel: (v: Partial<SeatDraft>) => void;
   onBrand: (b: BrandPreset) => void;
+  onCustomBrand: () => void;
+  modelPresets: ModelPreset[];
+  onApplyModelPreset: (mp: ModelPreset) => void;
+  onSaveModelPreset: (payload: { id?: string; brand: string; name: string; description?: string; seat: LineupSeatTemplate }) => Promise<ModelPreset>;
+  onDeleteModelPreset: (id: string) => Promise<void>;
   vaultKeys: string[];
   botArchetypes?: readonly BotArchetypeOption[];
 }) {
+  const toast = useToast();
   const brand = BRAND_PRESETS.find((b) => b.id === s.brand);
+  const effectiveBrand = s.brand ?? CUSTOM_BRAND_ID;
+  const effectiveBrandMeta = brandMeta(effectiveBrand);
+  const brandPresets = useMemo(
+    () => modelPresets.filter((p) => p.brand === effectiveBrand),
+    [modelPresets, effectiveBrand],
+  );
+  const presetCounts = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const p of modelPresets) {
+      map[p.brand] = (map[p.brand] ?? 0) + 1;
+    }
+    return map;
+  }, [modelPresets]);
+  const activeModelPreset = brandPresets.find((p) => p.id === s.model_preset_id) ?? null;
+
+  const [saveSlotOpen, setSaveSlotOpen] = useState(false);
+  const [slotName, setSlotName] = useState("");
+  const [savingSlot, setSavingSlot] = useState(false);
+  const [confirmDelSlotId, setConfirmDelSlotId] = useState<string | null>(null);
+  const [renamingSlot, setRenamingSlot] = useState<{ id: string; name: string } | null>(null);
+  const slotRenameCancelRef = useRef(false);
+
+  useEffect(() => {
+    if (!confirmDelSlotId) return;
+    const t = setTimeout(() => setConfirmDelSlotId(null), 3200);
+    return () => clearTimeout(t);
+  }, [confirmDelSlotId]);
+
+  const existingSlotByName = useMemo(() => {
+    const q = slotName.trim();
+    if (!q) return null;
+    return brandPresets.find((x) => x.name === q) ?? null;
+  }, [brandPresets, slotName]);
+
+  const defaultSlotSuggestion = () => {
+    if (s.adapter_type === "api_hosted" && s.model.trim()) return s.model.trim().slice(0, 40);
+    if ((s.adapter_type === "cli" || s.adapter_type === "mcp") && s.model_label.trim()) return s.model_label.trim().slice(0, 40);
+    return `${effectiveBrandMeta.display_name} 方案 ${brandPresets.length + 1}`;
+  };
+
+  const commitSaveSlot = async (overwritePreset?: ModelPreset) => {
+    const targetName = overwritePreset ? overwritePreset.name : slotName.trim();
+    if (!targetName || savingSlot) return;
+    setSavingSlot(true);
+    try {
+      const seatTpl = draftToTemplate({ ...s, brand: effectiveBrand });
+      const targetId = overwritePreset ? overwritePreset.id : existingSlotByName?.id;
+      const saved = await onSaveModelPreset({
+        id: targetId,
+        brand: effectiveBrand,
+        name: targetName,
+        description: overwritePreset?.description ?? "",
+        seat: seatTpl,
+      });
+      setSlotName("");
+      setSaveSlotOpen(false);
+      toast(targetId ? `已更新 ${effectiveBrandMeta.display_name} 模板「${saved.name}」` : `已存入 ${effectiveBrandMeta.display_name} 模板「${saved.name}」`);
+      if (s.adapter_type === "api_hosted" && s.inline_key.trim()) {
+        toast("临时粘贴的 Key 不会写入模板，请先在右上角「密钥库」永久存好并绑定");
+      }
+    } catch (e) {
+      toast(errorText(e), "err");
+    } finally {
+      setSavingSlot(false);
+    }
+  };
+
+  const commitRenameSlot = async (mp: ModelPreset, rawName: string) => {
+    setRenamingSlot(null);
+    const nextName = rawName.trim().slice(0, 60);
+    if (!nextName || nextName === mp.name) return;
+    if (brandPresets.some((x) => x.id !== mp.id && x.name === nextName)) {
+      toast(`该模型下已有名为「${nextName}」的模板`, "err");
+      return;
+    }
+    try {
+      await onSaveModelPreset({
+        id: mp.id,
+        brand: mp.brand,
+        name: nextName,
+        description: mp.description ?? "",
+        seat: mp.seat,
+      });
+      toast(`已改名为「${nextName}」`);
+    } catch (e) {
+      toast(errorText(e), "err");
+    }
+  };
+
   const selectedArchetype = botArchetypes?.find((a) => a.id === s.archetype) ?? null;
   return (
     <motion.div layout className="panel" style={{ padding: 12, borderRadius: 18 }} transition={spring.fluid}>
@@ -1228,17 +1404,18 @@ function SeatEditor({
           #{index + 1}
         </span>
       </div>
-      {/* one-click real names: binds name, colour and controller in one go */}
+      {/* one-click model brands: binds model family + opens its independent multi-template slots */}
       <div className="row wrap" style={{ gap: 5, marginTop: 10 }}>
         {BRAND_PRESETS.map((b) => {
           const on = s.brand === b.id;
+          const cnt = presetCounts[b.id] ?? 0;
           return (
             <motion.button
               key={b.id}
               whileTap={{ scale: 0.94 }}
               transition={spring.bouncy}
               onClick={() => onBrand(b)}
-              title={`${b.display_name} · ${adapterMeta(b.adapter_type).label}${b.model_label ? ` · ${b.model_label}` : ""}`}
+              title={`${b.display_name}${cnt > 0 ? ` · 已存 ${cnt} 套模板（点击载入最新模板）` : ` · ${adapterMeta(b.adapter_type).label}`}`}
               className="row"
               style={{
                 gap: 5,
@@ -1255,9 +1432,280 @@ function SeatEditor({
             >
               <i className="dot" style={{ color: b.color, width: 7, height: 7 }} />
               {b.display_name}
+              {cnt > 0 && (
+                <span className="num" style={{ fontSize: 10, opacity: 0.72, fontWeight: 600 }}>
+                  {cnt}
+                </span>
+              )}
             </motion.button>
           );
         })}
+        <motion.button
+          whileTap={{ scale: 0.94 }}
+          transition={spring.bouncy}
+          onClick={onCustomBrand}
+          title={`其他自定义模型${(presetCounts[CUSTOM_BRAND_ID] ?? 0) > 0 ? ` · 已存 ${presetCounts[CUSTOM_BRAND_ID]} 套模板` : ""}`}
+          className="row"
+          style={{
+            gap: 5,
+            height: 24,
+            padding: "0 9px 0 7px",
+            borderRadius: 999,
+            cursor: "pointer",
+            fontSize: 11.5,
+            border: `1px solid ${s.brand === CUSTOM_BRAND_ID ? "#5F7182" : "var(--line)"}`,
+            background: s.brand === CUSTOM_BRAND_ID ? "#5F718214" : "var(--surface)",
+            color: "var(--tx-1)",
+            fontWeight: s.brand === CUSTOM_BRAND_ID ? 600 : 450,
+          }}
+        >
+          <i className="dot" style={{ color: "#5F7182", width: 7, height: 7 }} />
+          其他
+          {(presetCounts[CUSTOM_BRAND_ID] ?? 0) > 0 && (
+            <span className="num" style={{ fontSize: 10, opacity: 0.72, fontWeight: 600 }}>
+              {presetCounts[CUSTOM_BRAND_ID]}
+            </span>
+          )}
+        </motion.button>
+      </div>
+
+      {/* Per-model multi-template switcher bar */}
+      <div
+        className="col"
+        style={{
+          gap: 6,
+          marginTop: 8,
+          padding: "7px 9px",
+          borderRadius: 11,
+          background: "var(--surface-2)",
+          border: "1px solid var(--line)",
+        }}
+      >
+        <div className="row wrap" style={{ gap: 5, alignItems: "center" }}>
+          <span className="muted" style={{ fontSize: 11, fontWeight: 600, flexShrink: 0, marginRight: 2 }}>
+            {effectiveBrandMeta.display_name} 模板
+          </span>
+          {brandPresets.map((mp) => {
+            const on = s.model_preset_id === mp.id;
+            const armed = confirmDelSlotId === mp.id;
+            const isRenaming = renamingSlot?.id === mp.id;
+            const tipParts = [
+              mp.seat.adapter_type === "api_hosted" ? mp.seat.model || "API" : adapterMeta(mp.seat.adapter_type).short,
+              mp.seat.api_key_ref || null,
+              mp.seat.base_url || null,
+            ].filter(Boolean);
+            return (
+              <div
+                key={mp.id}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  borderRadius: 8,
+                  border: `1px solid ${armed ? "#ecd0c9" : on ? effectiveBrandMeta.color : "var(--line)"}`,
+                  background: armed ? "#fbf1ee" : on ? `${effectiveBrandMeta.color}16` : "#ffffff",
+                  overflow: "hidden",
+                  maxWidth: 230,
+                }}
+              >
+                {isRenaming ? (
+                  <input
+                    className="input"
+                    autoFocus
+                    maxLength={60}
+                    value={renamingSlot.name}
+                    onChange={(e) => setRenamingSlot({ id: mp.id, name: e.target.value })}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") e.currentTarget.blur();
+                      if (e.key === "Escape") {
+                        slotRenameCancelRef.current = true;
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    onBlur={() => {
+                      if (slotRenameCancelRef.current) {
+                        slotRenameCancelRef.current = false;
+                        setRenamingSlot(null);
+                        return;
+                      }
+                      void commitRenameSlot(mp, renamingSlot.name);
+                    }}
+                    aria-label={`重命名模板 ${mp.name}`}
+                    style={{ width: 115, height: 22, padding: "2px 6px", fontSize: 11.5, border: 0 }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onApplyModelPreset(mp)}
+                    title={`切换至「${mp.name}」${tipParts.length ? `（${tipParts.join(" · ")}）` : ""}`}
+                    className="ellipsis"
+                    style={{
+                      border: 0,
+                      background: "transparent",
+                      color: "var(--tx-0)",
+                      fontSize: 11.5,
+                      fontWeight: on ? 600 : 450,
+                      padding: "2px 7px",
+                      height: 22,
+                      cursor: "pointer",
+                      maxWidth: 150,
+                    }}
+                  >
+                    {mp.name}
+                  </button>
+                )}
+                {!isRenaming && !armed && on && (
+                  <button
+                    type="button"
+                    onClick={() => setRenamingSlot({ id: mp.id, name: mp.name })}
+                    aria-label={`重命名模板 ${mp.name}`}
+                    title="重命名此模板"
+                    style={{
+                      border: 0,
+                      borderLeft: "1px solid var(--line)",
+                      background: "transparent",
+                      color: "var(--tx-3)",
+                      width: 20,
+                      height: 22,
+                      padding: 0,
+                      cursor: "pointer",
+                      display: "grid",
+                      placeItems: "center",
+                    }}
+                  >
+                    <PencilIcon />
+                  </button>
+                )}
+                {!isRenaming && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!armed) {
+                        setConfirmDelSlotId(mp.id);
+                        return;
+                      }
+                      setConfirmDelSlotId(null);
+                      try {
+                        await onDeleteModelPreset(mp.id);
+                        toast(`已删除模板「${mp.name}」`);
+                      } catch (e) {
+                        toast(errorText(e), "err");
+                      }
+                    }}
+                    aria-label={armed ? `确认删除模板 ${mp.name}` : `删除模板 ${mp.name}`}
+                    title={armed ? "再点一次确认删除" : "删除此模板"}
+                    style={{
+                      border: 0,
+                      borderLeft: "1px solid var(--line)",
+                      background: "transparent",
+                      color: armed ? "var(--danger)" : "var(--tx-3)",
+                      fontSize: armed ? 10.5 : 12.5,
+                      fontWeight: armed ? 600 : 400,
+                      padding: armed ? "0 5px" : 0,
+                      width: armed ? "auto" : 20,
+                      height: 22,
+                      cursor: "pointer",
+                      display: "grid",
+                      placeItems: "center",
+                    }}
+                  >
+                    {armed ? "删?" : "×"}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {brandPresets.length === 0 && !saveSlotOpen && (
+            <span className="muted" style={{ fontSize: 11 }}>
+              暂无模板，可存多个配置随时切换
+            </span>
+          )}
+          <span className="grow" />
+          {activeModelPreset && !saveSlotOpen && (
+            <button
+              type="button"
+              disabled={savingSlot}
+              onClick={() => void commitSaveSlot(activeModelPreset)}
+              title={`用当前参数覆盖保存「${activeModelPreset.name}」`}
+              style={{
+                border: "1px solid var(--line)",
+                background: "#ffffff",
+                color: "var(--tx-1)",
+                borderRadius: 7,
+                height: 22,
+                padding: "0 7px",
+                fontSize: 11,
+                cursor: "pointer",
+              }}
+            >
+              覆盖更新
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setSaveSlotOpen((v) => {
+                const next = !v;
+                if (next && !slotName.trim()) setSlotName(defaultSlotSuggestion());
+                return next;
+              });
+            }}
+            style={{
+              border: `1px solid ${saveSlotOpen ? "var(--accent)" : "var(--line)"}`,
+              background: saveSlotOpen ? "#fbf3ee" : "#ffffff",
+              color: saveSlotOpen ? "var(--accent-deep)" : "var(--tx-1)",
+              borderRadius: 7,
+              height: 22,
+              padding: "0 7px",
+              fontSize: 11,
+              fontWeight: 550,
+              cursor: "pointer",
+            }}
+          >
+            {saveSlotOpen ? "收起" : "＋ 存模板"}
+          </button>
+        </div>
+
+        <AnimatePresence initial={false}>
+          {saveSlotOpen && (
+            <motion.div
+              key="slot-save"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={spring.fluid}
+              style={{ overflow: "hidden" }}
+            >
+              <div className="row" style={{ gap: 6, paddingTop: 2 }}>
+                <input
+                  className="input"
+                  style={{ flex: 1, height: 28, padding: "4px 8px", fontSize: 12 }}
+                  maxLength={60}
+                  value={slotName}
+                  onChange={(e) => setSlotName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && slotName.trim() && !savingSlot) {
+                      e.preventDefault();
+                      void commitSaveSlot();
+                    }
+                    if (e.key === "Escape") setSaveSlotOpen(false);
+                  }}
+                  placeholder={`存入「${effectiveBrandMeta.display_name}」的模板名，如：中转站·高思考`}
+                  autoFocus
+                />
+                <Btn
+                  size="xs"
+                  variant="primary"
+                  disabled={!slotName.trim() || savingSlot}
+                  onClick={() => void commitSaveSlot()}
+                  style={{ height: 28, padding: "0 10px", fontSize: 11.5 }}
+                >
+                  {savingSlot ? "保存中…" : existingSlotByName ? "覆盖" : "保存"}
+                </Btn>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
       <AnimatePresence initial={false} mode="popLayout">
         {s.adapter_type === "rule_bot" && botArchetypes && botArchetypes.length > 0 && (

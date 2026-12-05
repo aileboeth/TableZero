@@ -1536,6 +1536,8 @@ class MatchActor:
                         hide_active_from_seats=cap_hide_active,
                     )
                 for sid, pkt in cap_packets.items():
+                    if self.match.status != MatchStatus.RUNNING or self.match.turn_seq != cap_turn_seq:
+                        break
                     await self.seat_manager.dispatch_turn_open(self.match.match_id, sid, pkt)
 
             post_lock.append(_dispatch_window)
@@ -1626,7 +1628,12 @@ class MatchActor:
         post_lock: list[PostLockFn] = []
         try:
             async with self._lock:
-                await self._pause_locked(reason, post_lock)
+                if self.match.status == MatchStatus.PAUSED:
+                    # Idempotent pause: re-persist & re-broadcast current paused state so out-of-sync clients heal.
+                    await self.store.save_match(self.match)
+                    self._queue_match_state_changed(post_lock, reason="already_paused")
+                else:
+                    await self._pause_locked(reason, post_lock)
         finally:
             if post_lock:
                 await self._flush_post_lock(post_lock)
@@ -1651,8 +1658,8 @@ class MatchActor:
             payload={"reason": reason},
             summary_text=f"对局已暂停：{reason}",
         )
-        self._append_and_queue_events([ev], post_lock)
         await self.store.save_match(self.match)
+        self._append_and_queue_events([ev], post_lock)
         self._queue_match_state_changed(post_lock, reason=reason)
 
         cap_presences = [self._seat_presence_snapshot(s) for s in self.match.seats]
@@ -1708,8 +1715,8 @@ class MatchActor:
                     payload={},
                     summary_text="对局已恢复进行。",
                 )
-                self._append_and_queue_events([ev], post_lock)
                 await self.store.save_match(self.match)
+                self._append_and_queue_events([ev], post_lock)
                 self._queue_match_state_changed(post_lock, reason="resumed")
 
                 # Re-dispatch TurnPackets for unsubmitted expected seats
@@ -1720,16 +1727,21 @@ class MatchActor:
                             pending_packets[sid] = self._build_turn_packet_locked(sid)
                 cap_presences = [self._seat_presence_snapshot(s) for s in self.match.seats]
                 cap_hide_active = self._is_hidden_phase_locked()
+                cap_turn_seq = self.match.turn_seq
 
                 async def _dispatch_resume() -> None:
                     await self.seat_manager.dispatch_match_resumed(self.match.match_id)
                     for p in cap_presences:
+                        if self.match.status != MatchStatus.RUNNING or self.match.turn_seq != cap_turn_seq:
+                            return
                         await self.ws_hub.broadcast_seat_presence(
                             self.match.match_id,
                             p,
                             hide_active_from_seats=cap_hide_active,
                         )
                     for sid, pkt in pending_packets.items():
+                        if self.match.status != MatchStatus.RUNNING or self.match.turn_seq != cap_turn_seq:
+                            break
                         await self.seat_manager.dispatch_turn_open(self.match.match_id, sid, pkt)
 
                 post_lock.append(_dispatch_resume)
@@ -1756,8 +1768,8 @@ class MatchActor:
                     payload={"reason": reason},
                     summary_text=f"对局已中止：{reason}",
                 )
-                self._append_and_queue_events([ev], post_lock)
                 await self.store.save_match(self.match)
+                self._append_and_queue_events([ev], post_lock)
                 self._queue_match_state_changed(post_lock, reason=reason)
                 summary = {"match_id": self.match.match_id, "status": "aborted", "reason": reason}
 

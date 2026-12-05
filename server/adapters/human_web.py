@@ -143,19 +143,9 @@ class HumanWebSeatAdapter:
     async def on_match_resumed(self) -> None:
         mb = self._ensure_mailbox()
         if self._state == SeatPresenceState.PAUSED:
-            if self._current_packet is not None:
-                self._state = SeatPresenceState.THINKING
-                self._thinking_since_ms = _now_ms()
-            else:
-                self._state = SeatPresenceState.READY
+            self._state = SeatPresenceState.READY
         mb.mark_resumed()
         await self._emit_presence()
-        if (
-            self._current_packet is not None
-            and self._callbacks is not None
-            and self._callbacks.on_human_turn_opened is not None
-        ):
-            await self._callbacks.on_human_turn_opened(self.seat_id, self._current_packet)
 
     async def on_seat_exited(self, summary: dict[str, Any]) -> None:
         mb = self._ensure_mailbox()

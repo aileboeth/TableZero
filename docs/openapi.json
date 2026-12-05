@@ -944,6 +944,142 @@
         }
       }
     },
+    "/api/v1/god/model-presets": {
+      "get": {
+        "tags": [
+          "god"
+        ],
+        "summary": "List Model Presets",
+        "operationId": "list_model_presets_api_v1_god_model_presets_get",
+        "parameters": [
+          {
+            "name": "brand",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Brand"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Model Presets Api V1 God Model Presets Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "god"
+        ],
+        "summary": "Upsert Model Preset",
+        "operationId": "upsert_model_preset_api_v1_god_model_presets_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertModelPresetBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Upsert Model Preset Api V1 God Model Presets Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/god/model-presets/{preset_id}": {
+      "delete": {
+        "tags": [
+          "god"
+        ],
+        "summary": "Delete Model Preset",
+        "operationId": "delete_model_preset_api_v1_god_model_presets__preset_id__delete",
+        "parameters": [
+          {
+            "name": "preset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Preset Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Model Preset Api V1 God Model Presets  Preset Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/god/tts/config": {
       "get": {
         "tags": [
@@ -3193,6 +3329,11 @@
             "type": "string",
             "title": "Api Key"
           },
+          "persist_local": {
+            "type": "boolean",
+            "title": "Persist Local",
+            "default": true
+          },
           "persist_env_local": {
             "type": "boolean",
             "title": "Persist Env Local",
@@ -3372,6 +3513,57 @@
           "name"
         ],
         "title": "UpsertLineupBody"
+      },
+      "UpsertModelPresetBody": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "brand": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Brand"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 60,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "default": ""
+          },
+          "seat": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Seat"
+          }
+        },
+        "type": "object",
+        "required": [
+          "brand",
+          "name"
+        ],
+        "title": "UpsertModelPresetBody"
       },
       "ValidationError": {
         "properties": {
