@@ -169,8 +169,10 @@ async def store_api_key(
         raise HTTPException(status_code=422, detail=str(exc)) from None
     meta_fn = getattr(ctx.key_vault, "get_key_meta", None)
     meta = meta_fn(raw_name) if callable(meta_fn) else {}
+    canonical_fn = getattr(ctx.key_vault, "canonical_ref", None)
+    key_ref = canonical_fn(raw_name) if callable(canonical_fn) else f"vault:{raw_name}"
     return {
-        "key_ref": f"vault:{raw_name}",
+        "key_ref": key_ref,
         "name": raw_name,
         "masked": masked,
         "provider": meta.get("provider", ""),
@@ -224,6 +226,9 @@ async def delete_api_key(
     out: dict[str, Any] = {"deleted": deleted, "key_name": key_name}
     if not deleted and ctx.key_vault.has_key(key_name):
         out["reason"] = "这个 Key 来自 .env / .env.local 或系统环境变量，网页不会改你的配置文件，请手动删除那一行。"
+    elif deleted and ctx.key_vault.has_key(key_name):
+        out["fallback_env"] = True
+        out["reason"] = "已删除本地密钥库里的覆盖配置；原始 Key 仍在 .env / 环境变量中（网页不会修改 .env 文件）。"
     return out
 
 

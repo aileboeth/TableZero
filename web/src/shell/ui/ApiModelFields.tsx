@@ -175,17 +175,35 @@ function isLoopbackBaseUrl(raw: string): boolean {
 }
 
 /** Mirrors the backend rule: a seat without an explicit key may only fall back to the default
- * env key of the vendor whose host it targets (never a third-party relay). */
-const IMPLICIT_KEY_HOSTS = ["openai.com", "anthropic.com", "googleapis.com", "x.ai", "deepseek.com", "openrouter.ai"];
-function implicitKeyAllowed(raw: string): boolean {
-  const trimmed = raw.trim();
+ * env key of the vendor matching its provider & host (never a third-party relay or mismatched vendor). */
+const IMPLICIT_KEY_HOSTS_BY_PROVIDER: Record<ApiProvider, string[]> = {
+  openai_compatible: ["openai.com", "x.ai", "deepseek.com", "openrouter.ai"],
+  anthropic: ["anthropic.com"],
+  gemini: ["googleapis.com"],
+};
+
+export function implicitKeyAllowed(provider: ApiProvider, raw: string | undefined | null): boolean {
+  const trimmed = (raw ?? "").trim();
   if (!trimmed || isLoopbackBaseUrl(trimmed)) return true;
   try {
     const host = new URL(trimmed).hostname.toLowerCase();
-    return IMPLICIT_KEY_HOSTS.some((s) => host === s || host.endsWith(`.${s}`));
+    const suffixes = IMPLICIT_KEY_HOSTS_BY_PROVIDER[provider] ?? IMPLICIT_KEY_HOSTS_BY_PROVIDER.openai_compatible;
+    return suffixes.some((s) => host === s || host.endsWith(`.${s}`));
   } catch {
     return false;
   }
+}
+
+export function keyRefName(raw: string | undefined | null): string {
+  return (raw ?? "").trim().replace(/^(?:vault|env|mem):/i, "").trim();
+}
+
+export function findVaultKey(entries: VaultKey[] | undefined, ref: string | undefined | null): VaultKey | undefined {
+  if (!entries?.length || !ref?.trim()) return undefined;
+  const exact = entries.find((k) => k.key_ref === ref);
+  if (exact) return exact;
+  const name = keyRefName(ref);
+  return name ? entries.find((k) => k.name === name) : undefined;
 }
 
 const cleanUrl = (raw: string | undefined | null) => (raw ?? "").trim().replace(/\/+$/, "");
@@ -230,15 +248,16 @@ export function ApiModelFields({
   const boxRef = useRef<HTMLDivElement>(null);
 
   // A vault key bound to a URL decides where requests go (the backend enforces the same).
-  const boundEntry = value.key_ref ? vaultKeyEntries?.find((k) => k.key_ref === value.key_ref) : undefined;
+  const boundEntry = findVaultKey(vaultKeyEntries, value.key_ref);
   const boundUrl = cleanUrl(boundEntry?.base_url);
   useEffect(() => {
     if (boundUrl && cleanUrl(value.base_url) !== boundUrl) onChange({ base_url: boundUrl });
   }, [boundUrl, value.base_url, onChange]);
 
+  const effBaseUrl = boundUrl || cleanUrl(value.base_url);
   const inlineTrim = value.inline_key.trim();
   const inlineFp = inlineTrim ? `inline:${inlineTrim.length}:${inlineTrim.slice(-4)}` : "";
-  const cacheKey = `${value.provider}|${value.base_url.trim().replace(/\/+$/, "")}|${value.key_ref}|${inlineFp}`;
+  const cacheKey = `${value.provider}|${effBaseUrl}|${value.key_ref}|${inlineFp}`;
 
   // Clear model cache whenever vault keys are added/edited/deleted
   useEffect(() => {
@@ -270,18 +289,18 @@ export function ApiModelFields({
       try {
         const res = await api.god<{ models: DiscoveredModel[]; base_url: string }>("POST", "/api/v1/god/models", {
           provider: value.provider,
-          base_url: value.base_url.trim() || null,
+          base_url: effBaseUrl || null,
           api_key_ref: value.key_ref || null,
           inline_api_key: value.inline_key.trim() || null,
         });
         const list = res.models ?? [];
         MODEL_CACHE.set(cacheKey, list);
         setModels(list);
-        if (value.base_url.trim() || value.key_ref) {
+        if (effBaseUrl || value.key_ref) {
           rememberApiEndpoint({
             provider: value.provider,
-            base_url: value.base_url,
-            key_ref: value.key_ref,
+            base_url: effBaseUrl,
+            key_ref: boundEntry?.key_ref ?? value.key_ref,
             model: value.model,
             reasoning_effort: value.reasoning_effort,
             total_turn_timeout_sec: value.total_turn_timeout_sec,
@@ -303,7 +322,7 @@ export function ApiModelFields({
         setLoading(false);
       }
     },
-    [cacheKey, toast, value.base_url, value.inline_key, value.key_ref, value.model, value.provider, value.reasoning_effort, value.total_turn_timeout_sec],
+    [boundEntry?.key_ref, cacheKey, effBaseUrl, toast, value.inline_key, value.key_ref, value.model, value.provider, value.reasoning_effort, value.total_turn_timeout_sec],
   );
 
   // Auto-fetch models silently only when explicit credentials exist (key_ref chosen, inline_key typed) or loopback base_url
@@ -312,7 +331,7 @@ export function ApiModelFields({
       setModels(MODEL_CACHE.get(cacheKey)!);
       return;
     }
-    const isLocal = isLoopbackBaseUrl(value.base_url);
+    const isLocal = isLoopbackBaseUrl(effBaseUrl);
     const canTryAuto = Boolean(value.inline_key.trim() || value.key_ref || isLocal);
     if (!canTryAuto) {
       setModels([]);
@@ -322,7 +341,7 @@ export function ApiModelFields({
       void fetchModels(true, false);
     }, 480);
     return () => window.clearTimeout(timer);
-  }, [cacheKey, fetchModels, value.base_url, value.inline_key, value.key_ref]);
+  }, [cacheKey, effBaseUrl, fetchModels, value.inline_key, value.key_ref]);
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -388,10 +407,12 @@ export function ApiModelFields({
                 onChange={(e) => {
                   const picked = savedEps.find((x) => x.id === e.target.value);
                   if (!picked) return;
+                  const pickedEntry = findVaultKey(vaultKeyEntries, picked.key_ref);
                   const patch: Partial<ApiModelFieldsValue> = {
                     provider: picked.provider,
-                    base_url: picked.base_url,
-                    key_ref: picked.key_ref,
+                    base_url: cleanUrl(pickedEntry?.base_url) || picked.base_url,
+                    key_ref: pickedEntry?.key_ref ?? picked.key_ref,
+                    ...(picked.key_ref ? { inline_key: "" } : {}),
                   };
                   if (picked.reasoning_effort !== undefined) patch.reasoning_effort = picked.reasoning_effort;
                   if (picked.total_turn_timeout_sec !== undefined) patch.total_turn_timeout_sec = picked.total_turn_timeout_sec;
@@ -429,10 +450,10 @@ export function ApiModelFields({
       <div className="row" style={{ gap: 8 }}>
         <select
           className="select"
-          value={value.key_ref}
+          value={boundEntry?.key_ref ?? value.key_ref}
           onChange={(e) => {
             const nextRef = e.target.value;
-            const entry = vaultKeyEntries?.find((k) => k.key_ref === nextRef);
+            const entry = findVaultKey(vaultKeyEntries, nextRef);
             // Always replace the URL: keeping the previous key's relay URL would send the
             // newly chosen key (e.g. an official one) to that relay.
             const nextPatch: Partial<ApiModelFieldsValue> = { key_ref: nextRef, base_url: cleanUrl(entry?.base_url) };
@@ -447,7 +468,7 @@ export function ApiModelFields({
           style={{ maxWidth: 250 }}
         >
           <option value="">密钥：自动 / 环境变量</option>
-          {value.key_ref && !vaultKeys.includes(value.key_ref) && (
+          {value.key_ref && !boundEntry && !vaultKeys.includes(value.key_ref) && (
             <option value={value.key_ref}>{value.key_ref}（未在密钥库）</option>
           )}
           {vaultKeys.map((k) => {
@@ -483,7 +504,7 @@ export function ApiModelFields({
           autoComplete="off"
         />
       </div>
-      {!value.key_ref && !value.inline_key.trim() && !implicitKeyAllowed(value.base_url) && (
+      {!value.key_ref && !value.inline_key.trim() && !implicitKeyAllowed(value.provider, value.base_url) && (
         <div style={{ fontSize: 11.5, color: "var(--warn)", lineHeight: 1.45 }}>
           这个接口地址没有绑定密钥，开局会被拒绝（不会把环境变量里的官方 Key 发给第三方）。请在上方选择密钥库里的密钥，或直接粘贴 Key。
         </div>

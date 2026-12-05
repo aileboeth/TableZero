@@ -18,7 +18,7 @@ import type {
   VaultKey,
 } from "../api/types";
 import { ADAPTERS, BRAND_PRESETS, adapterMeta } from "../constants";
-import { ApiModelFields, type ApiModelFieldsValue } from "../ui/ApiModelFields";
+import { ApiModelFields, findVaultKey, implicitKeyAllowed, keyRefName, type ApiModelFieldsValue } from "../ui/ApiModelFields";
 import { Modal, useToast } from "../ui/kit";
 import { Btn, Chip, Segmented, spring } from "../ui/motion";
 
@@ -263,6 +263,7 @@ export function KeysDialog({
 
   // Key editor state
   const [editingKeyName, setEditingKeyName] = useState<string | null>(null);
+  const [editingKeyRef, setEditingKeyRef] = useState<string | null>(null);
   const [keyName, setKeyName] = useState("");
   const [keyProvider, setKeyProvider] = useState<ApiProviderKind>("openai_compatible");
   const [keyBaseUrl, setKeyBaseUrl] = useState("");
@@ -325,6 +326,7 @@ export function KeysDialog({
 
   const resetKeyForm = () => {
     setEditingKeyName(null);
+    setEditingKeyRef(null);
     setKeyName("");
     setKeyProvider("openai_compatible");
     setKeyBaseUrl("");
@@ -343,14 +345,15 @@ export function KeysDialog({
     }
     setSavingKey(true);
     try {
-      await api.god("POST", "/api/v1/god/keys", {
+      const saved = await api.god<{ key_ref?: string }>("POST", "/api/v1/god/keys", {
         key_name: finalName,
         api_key: keySecret.trim(),
         provider: keyProvider,
         base_url: keyBaseUrl.trim(),
         persist_local: true,
       });
-      toast(editingKeyName ? `已更新接口「vault:${finalName}」` : `已永久存入「vault:${finalName}」`);
+      const shownRef = saved?.key_ref || editingKeyRef || `vault:${finalName}`;
+      toast(editingKeyName ? `已更新接口「${shownRef}」` : `已永久存入「${shownRef}」`);
       resetKeyForm();
       await refreshKeys();
       notifyVaultKeysChanged();
@@ -381,8 +384,8 @@ export function KeysDialog({
   const keyUsageCount = useMemo(() => {
     const map: Record<string, number> = {};
     for (const mp of modelPresets) {
-      const ref = (mp.seat.api_key_ref ?? "").trim();
-      if (ref) map[ref] = (map[ref] ?? 0) + 1;
+      const norm = keyRefName(mp.seat.api_key_ref);
+      if (norm) map[norm] = (map[norm] ?? 0) + 1;
     }
     return map;
   }, [modelPresets]);
@@ -620,7 +623,7 @@ export function KeysDialog({
           <div className="col" style={{ gap: 8 }}>
             <AnimatePresence initial={false}>
               {keys.map((k) => {
-                const refs = keyUsageCount[k.key_ref] ?? 0;
+                const refs = keyUsageCount[k.name] ?? 0;
                 const armed = confirmDelKey === k.key_ref;
                 const isEditing = editingKeyName === k.name;
                 return (
@@ -667,6 +670,7 @@ export function KeysDialog({
                         size="xs"
                         onClick={() => {
                           setEditingKeyName(k.name);
+                          setEditingKeyRef(k.key_ref);
                           setKeyName(k.name);
                           setKeyProvider((k.provider || "openai_compatible") as ApiProviderKind);
                           setKeyBaseUrl(k.base_url || "");
@@ -701,7 +705,7 @@ export function KeysDialog({
                               if (editingKeyName === k.name) resetKeyForm();
                               await refreshKeys();
                               notifyVaultKeysChanged();
-                              if (r.deleted) toast(`已删除 ${k.key_ref}`);
+                              if (r.deleted) toast(r.reason || `已删除 ${k.key_ref}`);
                               else toast(r.reason || `${k.key_ref} 没有删掉`, "err");
                             } catch (e) {
                               toast(errorText(e), "err");
@@ -753,7 +757,7 @@ export function KeysDialog({
           >
             <div className="row between">
               <b style={{ fontSize: 13 }}>
-                {editingKeyName ? `编辑接口 · vault:${editingKeyName}` : "新增接口与密钥（永久存本机）"}
+                {editingKeyName ? `编辑接口 · ${editingKeyRef || `vault:${editingKeyName}`}` : "新增接口与密钥（永久存本机）"}
               </b>
               {editingKeyName && (
                 <Btn size="xs" onClick={resetKeyForm}>
@@ -1034,10 +1038,13 @@ export function KeysDialog({
               const bm = brandMeta(mp.brand);
               const t = mp.seat;
               const armed = confirmDelPreset === mp.id;
-              const missingKey = t.adapter_type === "api_hosted" && Boolean(t.base_url?.trim()) && !t.api_key_ref?.trim();
-              const boundVault = t.api_key_ref ? keys.find((k) => k.key_ref === t.api_key_ref) : null;
+              const boundVault = findVaultKey(keys, t.api_key_ref);
               // The bound key's URL is what the backend actually uses
               const effUrl = boundVault?.base_url || t.base_url || "";
+              const missingKey =
+                t.adapter_type === "api_hosted" &&
+                !t.api_key_ref?.trim() &&
+                !implicitKeyAllowed((t.provider ?? "openai_compatible") as ApiProviderKind, effUrl);
               return (
                 <div
                   key={mp.id}
@@ -1124,7 +1131,10 @@ export function KeysDialog({
             const armed = confirmDelLineup === lp.id;
             const busy = busyLineupId === lp.id;
             const unboundCount = lp.seats.filter(
-              (s) => s.adapter_type === "api_hosted" && Boolean(s.base_url?.trim()) && !s.api_key_ref?.trim(),
+              (s) =>
+                s.adapter_type === "api_hosted" &&
+                !s.api_key_ref?.trim() &&
+                !implicitKeyAllowed((s.provider ?? "openai_compatible") as ApiProviderKind, s.base_url),
             ).length;
             const matchableCount = lp.seats.filter(
               (s) => s.adapter_type === "api_hosted" && !s.api_key_ref?.trim() && findMatchingKeyForUrl(s.base_url) !== null,
@@ -1186,7 +1196,12 @@ export function KeysDialog({
                 </div>
                 <div className="col" style={{ gap: 4 }}>
                   {lp.seats.map((s, idx) => {
-                    const missing = s.adapter_type === "api_hosted" && Boolean(s.base_url?.trim()) && !s.api_key_ref?.trim();
+                    const boundVault = findVaultKey(keys, s.api_key_ref);
+                    const effUrl = boundVault?.base_url || s.base_url || "";
+                    const missing =
+                      s.adapter_type === "api_hosted" &&
+                      !s.api_key_ref?.trim() &&
+                      !implicitKeyAllowed((s.provider ?? "openai_compatible") as ApiProviderKind, effUrl);
                     return (
                       <div
                         key={idx}
@@ -1215,8 +1230,8 @@ export function KeysDialog({
                             <span className="mono" style={{ color: missing ? "var(--danger)" : "var(--tx-1)" }}>
                               {s.api_key_ref || (missing ? "未绑密钥" : "环境变量")}
                             </span>
-                            <span className="mono muted ellipsis" style={{ maxWidth: 260 }}>
-                              {s.base_url || "官方默认"}
+                            <span className="mono muted ellipsis" style={{ maxWidth: 260 }} title={effUrl || "官方默认"}>
+                              {effUrl || "官方默认"}
                             </span>
                           </>
                         ) : (

@@ -360,6 +360,13 @@ class KeyVault:
             return "env", raw[len("env:") :].strip()
         return "auto", raw
 
+    @staticmethod
+    def canonical_ref(key_name: str) -> str:
+        """Canonical ref string (`env:FOO_API_KEY` for uppercase `*_API_KEY`, else `vault:<name>`)."""
+        _, name = KeyVault._strip_ref_prefix(key_name)
+        prefix = "env" if (_is_allowed_env_key_name(name) and name.isupper()) else "vault"
+        return f"{prefix}:{name}"
+
     def mask_key(self, raw_key: str) -> str:
         return _mask_secret(raw_key)
 
@@ -563,10 +570,9 @@ class KeyVault:
 
         for k, val in persisted.items():
             if val:
-                ref_prefix = "env" if (_is_allowed_env_key_name(k) and k.isupper()) else "vault"
                 meta = key_meta.get(k) or {}
                 seen[k] = {
-                    "ref": f"{ref_prefix}:{k}",
+                    "ref": self.canonical_ref(k),
                     "key_name": k,
                     "source": "local",
                     "masked": self.mask_key(val),
@@ -576,11 +582,10 @@ class KeyVault:
 
         for k, val in mem_keys.items():
             if val and not k.startswith("_inline_"):
-                ref_prefix = "env" if (_is_allowed_env_key_name(k) and k.isupper()) else "vault"
                 src = "local" if k in persisted else "vault"
                 meta = key_meta.get(k) or {}
                 seen[k] = {
-                    "ref": f"{ref_prefix}:{k}",
+                    "ref": self.canonical_ref(k),
                     "key_name": k,
                     "source": src,
                     "masked": self.mask_key(val),
@@ -594,19 +599,12 @@ class KeyVault:
 
         return list(seen.values())
 
-    def has_named_entry(self, key_name: str) -> bool:
-        """True when `key_name` is a vault entry (memory or local file), not only `.env`/environment."""
-        _, name = self._strip_ref_prefix(key_name)
-        with self._lock:
-            return name in self._memory_keys or name in self._persisted_keys
-
     def delete_key(self, key_name: str) -> bool:
         """Delete a vault key (memory + `data/key_vault.json`).
 
-        Keys that come only from `.env` / `.env.local` / the environment are the user's own
-        files and are never edited from here; for those this returns False. A `.env.local`
-        line is removed only when the same name was also persisted through this vault
-        (`persist_env_local=True` writes both).
+        Never edits the user's `.env` / `.env.local` files or process environment:
+        deleting an entry whose name also exists in `.env` only removes the local vault
+        override so lookup falls back to `.env`.
         """
         _, name = self._strip_ref_prefix(key_name)
         existed = False
@@ -621,8 +619,6 @@ class KeyVault:
                 del self._persisted_keys[name]
                 self._save_local_vault_unlocked()
                 existed = True
-                if self._remove_env_local_entry(name):
-                    self._env_file_cache.pop(name, None)
         return existed
 
 
@@ -1279,11 +1275,17 @@ class ApiHostedSeatAdapter:
         return bool(self.profile.api_key and self.profile.api_key.strip())
 
     def _effective_base_url(self) -> str:
-        """Where requests go: the URL bound to the seat's vault key wins over the seat copy."""
+        """Where requests go: a vault key's bound URL wins over seat/default URL copies."""
         if not self._has_inline_key():
-            bound = _vault_bound_base_url(self._key_vault, self.profile.api_key_ref)
-            if bound:
-                return bound
+            explicit_ref = (self.profile.api_key_ref or "").strip()
+            if explicit_ref:
+                bound = _vault_bound_base_url(self._key_vault, explicit_ref)
+                if bound:
+                    return bound
+            elif not (self.profile.base_url and self.profile.base_url.strip()):
+                bound = _vault_bound_base_url(self._key_vault, self.profile.resolved_api_key_ref())
+                if bound:
+                    return bound
         return self.profile.resolved_base_url()
 
     def _resolve_api_key(self) -> str:
@@ -1292,12 +1294,23 @@ class ApiHostedSeatAdapter:
         explicit_ref = (self.profile.api_key_ref or "").strip()
         ref = self.profile.resolved_api_key_ref()
         base_url = self._effective_base_url()
-        if not explicit_ref and not _implicit_env_ref_allowed(ref, base_url):
-            raise ArenaError(
-                ErrorCode.ERR_UNAUTHORIZED,
-                f"座位接口 {_url_host(base_url) or base_url} 没有绑定密钥。为防止把默认环境变量 "
-                f"{ref.split(':', 1)[-1]} 里的官方 Key 发给第三方地址，请在座位上选择密钥库里的密钥或粘贴 Key。",
-            )
+        if not explicit_ref:
+            bound = _vault_bound_base_url(self._key_vault, ref)
+            if bound:
+                if base_url.rstrip("/").lower() != bound.rstrip("/").lower():
+                    if _is_loopback_url(base_url):
+                        return "local-no-key"
+                    raise ArenaError(
+                        ErrorCode.ERR_UNAUTHORIZED,
+                        f"默认密钥 {ref.split(':', 1)[-1]} 已在密钥库绑定到 {_url_host(bound) or bound}，"
+                        f"不会发送到 {_url_host(base_url) or base_url}。请在座位上显式选择对应密钥或粘贴 Key。",
+                    )
+            elif not _implicit_env_ref_allowed(ref, base_url):
+                raise ArenaError(
+                    ErrorCode.ERR_UNAUTHORIZED,
+                    f"座位接口 {_url_host(base_url) or base_url} 没有绑定密钥。为防止把默认环境变量 "
+                    f"{ref.split(':', 1)[-1]} 里的官方 Key 发给第三方地址，请在座位上选择密钥库里的密钥或粘贴 Key。",
+                )
         if self._key_vault is not None:
             val = self._key_vault.get_key(ref)
             if val:
@@ -2248,16 +2261,30 @@ async def discover_provider_models(
                 ErrorCode.ERR_UNAUTHORIZED,
                 f"所选密钥引用 '{explicit_ref}' 未找到或不受支持（环境变量引用必须以 _API_KEY 结尾）。",
             )
-    elif _implicit_env_ref_allowed(profile.resolved_api_key_ref(), resolved_base):
-        default_ref = profile.resolved_api_key_ref()
-        if key_vault is not None:
-            resolved_key = key_vault.get_key(default_ref)
-        else:
-            _, raw_name = KeyVault._strip_ref_prefix(default_ref)
-            if _is_allowed_env_key_name(raw_name):
-                resolved_key = os.environ.get(raw_name) or os.environ.get(raw_name.upper())
     else:
-        if _is_loopback_url(resolved_base):
+        default_ref = profile.resolved_api_key_ref()
+        bound = _vault_bound_base_url(key_vault, default_ref)
+        if bound:
+            if not cleaned_base or resolved_base.rstrip("/").lower() == bound.rstrip("/").lower():
+                resolved_base = bound
+                if key_vault is not None:
+                    resolved_key = key_vault.get_key(default_ref)
+            elif _is_loopback_url(resolved_base):
+                resolved_key = "local-no-key"
+            else:
+                raise ArenaError(
+                    ErrorCode.ERR_UNAUTHORIZED,
+                    f"默认密钥 {default_ref.split(':', 1)[-1]} 已在密钥库绑定到 {_url_host(bound) or bound}，"
+                    f"不会发送到 {_url_host(resolved_base) or resolved_base}。请显式选择对应密钥或直接粘贴 API Key。",
+                )
+        elif _implicit_env_ref_allowed(default_ref, resolved_base):
+            if key_vault is not None:
+                resolved_key = key_vault.get_key(default_ref)
+            else:
+                _, raw_name = KeyVault._strip_ref_prefix(default_ref)
+                if _is_allowed_env_key_name(raw_name):
+                    resolved_key = os.environ.get(raw_name) or os.environ.get(raw_name.upper())
+        elif _is_loopback_url(resolved_base):
             resolved_key = "local-no-key"
         else:
             raise ArenaError(

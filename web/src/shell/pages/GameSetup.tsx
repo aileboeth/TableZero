@@ -10,7 +10,7 @@ import { depositInlineKeyToVault, KeysDialog, LINEUPS_SYNC_EVENT, notifyLineupsC
 import { go, rememberSeatTokens } from "../router";
 import { getStage, type BotArchetypeOption } from "../stage/registry";
 import { Avatar, useToast } from "../ui/kit";
-import { ApiModelFields, rememberApiEndpoint, type ApiProvider, type ReasoningEffort } from "../ui/ApiModelFields";
+import { ApiModelFields, findVaultKey, rememberApiEndpoint, type ApiProvider, type ReasoningEffort } from "../ui/ApiModelFields";
 import { Btn, Cascade, CascadeItem, Chip, Odometer, Segmented, Toggle, spring } from "../ui/motion";
 import { describeSetting, SchemaForm } from "../ui/SchemaForm";
 
@@ -399,6 +399,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
           typeof t.total_turn_timeout_sec === "number" && Number.isFinite(t.total_turn_timeout_sec) && t.total_turn_timeout_sec >= 0
             ? t.total_turn_timeout_sec
             : 0;
+        const boundKey = findVaultKey(keys, t.api_key_ref);
         return {
           ...s,
           brand: mp.brand,
@@ -410,8 +411,8 @@ export function GameSetup({ gameId }: { gameId: string }) {
           model_label: t.model_label ?? "",
           provider,
           model: t.model ?? "",
-          base_url: t.base_url ?? "",
-          key_ref: t.api_key_ref ?? "",
+          base_url: boundKey?.base_url?.trim() || t.base_url || "",
+          key_ref: boundKey?.key_ref ?? t.api_key_ref ?? "",
           inline_key: "",
           reasoning_effort: effort,
           total_turn_timeout_sec: timeoutSec,
@@ -465,7 +466,11 @@ export function GameSetup({ gameId }: { gameId: string }) {
     if (p) setPresetId(p.id);
   }
   const patch = (k: number, v: Partial<SeatDraft>) => {
-    setActiveLineupId(null);
+    const keysOnlyBaseUrl = Object.keys(v).length === 1 && "base_url" in v;
+    const curSeat = keysOnlyBaseUrl ? seats.find((s) => s.key === k) : undefined;
+    const bound = curSeat?.key_ref ? findVaultKey(keys, curSeat.key_ref)?.base_url?.trim().replace(/\/+$/, "") : "";
+    const isAutoBoundSync = Boolean(bound && (v.base_url ?? "").trim().replace(/\/+$/, "") === bound);
+    if (!isAutoBoundSync) setActiveLineupId(null);
     setSeats((cur) => cur.map((s) => (s.key === k ? { ...s, ...v } : s)));
   };
 
@@ -476,7 +481,15 @@ export function GameSetup({ gameId }: { gameId: string }) {
     const maxP = m?.max_players ?? Math.max(tplSeats.length, 16);
     const targetCount = Math.min(maxP, Math.max(minP, tplSeats.length));
 
-    const nextSeats: SeatDraft[] = tplSeats.slice(0, targetCount).map((t, i) => templateToDraft(t, i));
+    const nextSeats: SeatDraft[] = tplSeats.slice(0, targetCount).map((t, i) => {
+      const d = templateToDraft(t, i);
+      const bound = findVaultKey(keys, d.key_ref);
+      if (bound) {
+        d.key_ref = bound.key_ref;
+        if (bound.base_url?.trim()) d.base_url = bound.base_url.trim().replace(/\/+$/, "");
+      }
+      return d;
+    });
     while (nextSeats.length < targetCount) {
       nextSeats.push(draft(nextSeats.length));
     }
@@ -776,7 +789,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
           </p>
 
           {m && (
-            <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1.05fr) minmax(0,1fr)", gap: 26, marginTop: 30 }} className="setup-grid">
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1.05fr) minmax(0,1fr)", gap: 26, marginTop: 30, position: "relative", zIndex: 1 }} className="setup-grid">
               {/* left: presets & rules */}
               <div className="col" style={{ gap: 22 }}>
                 <Block title="平衡预设" note="选一个，人数会跟着变">
@@ -834,7 +847,7 @@ export function GameSetup({ gameId }: { gameId: string }) {
                     {showAdvanced && (
                       <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={spring.fluid} style={{ overflow: "hidden" }}>
                         <div className="panel" style={{ padding: 16 }}>
-                          <SchemaForm schema={m.config_schema} value={config} hidden={["preset"]} onChange={(v) => setOverrides(diff(preset?.config ?? {}, v))} idPrefix="cfg" dense />
+                          <SchemaForm schema={m.config_schema} value={config} labels={stage?.labels} hidden={["preset"]} onChange={(v) => setOverrides(diff(preset?.config ?? {}, v))} idPrefix="cfg" dense />
                         </div>
                       </motion.div>
                     )}

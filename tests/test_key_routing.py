@@ -153,12 +153,23 @@ def test_key_routes_names_delete_and_inline_isolation(tmp_path: Path) -> None:
         assert r.json()["deleted"] is False and r.json().get("reason")
         assert "RELAY_API_KEY" in (tmp_path / ".env.local").read_text(encoding="utf-8")
 
-        # ...but its URL can be edited without re-pasting the key
+        # ...but its URL can be edited without re-pasting the key, and POST returns the same
+        # canonical key_ref (`env:RELAY_API_KEY`) as GET /god/keys
         r = client.post("/api/v1/god/keys", headers=h,
                         json={"key_name": "RELAY_API_KEY", "api_key": "", "base_url": "https://relay.example.com/v1"})
         assert r.status_code == 200, r.text
+        assert r.json()["key_ref"] == "env:RELAY_API_KEY"
+        listed = {k["name"]: k for k in client.get("/api/v1/god/keys", headers=h).json()["keys"]}
+        assert listed["RELAY_API_KEY"]["key_ref"] == "env:RELAY_API_KEY"
         assert app.state.ctx.key_vault.get_key("env:RELAY_API_KEY") == "sk-from-env-local-444444"
         assert app.state.ctx.key_vault.get_key_meta("RELAY_API_KEY")["base_url"] == "https://relay.example.com/v1"
+
+        # Deleting the edited override must STILL leave the user's .env.local untouched
+        d = client.delete("/api/v1/god/keys/RELAY_API_KEY", headers=h)
+        assert d.status_code == 200 and d.json()["deleted"] is True and d.json().get("fallback_env") is True
+        assert 'RELAY_API_KEY="sk-from-env-local-444444"' in (tmp_path / ".env.local").read_text(encoding="utf-8")
+        assert app.state.ctx.key_vault.get_key("env:RELAY_API_KEY") == "sk-from-env-local-444444"
+        assert app.state.ctx.key_vault.get_key_meta("RELAY_API_KEY") == {}
 
         cr = client.post("/api/v1/matches", headers=h, json={
             "game_id": "trust_betrayal",
@@ -184,3 +195,66 @@ def test_key_routes_names_delete_and_inline_isolation(tmp_path: Path) -> None:
         assert "inline_api_key" not in seat_cfg and "api_key" not in seat_cfg
         assert seat_cfg["api_key_ref"].startswith("vault:_inline_")
         assert app.state.ctx.key_vault.get_key(seat_cfg["api_key_ref"]) == "sk-pasted-666666"
+
+
+async def test_implicit_default_key_bound_url_never_leaks_to_official_host() -> None:
+    vault = KeyVault()
+    vault.set_key("OPENAI_API_KEY", "sk-relay-only-777777", base_url="https://my-relay.example.com/v1")
+
+    # Implicit seat with no URL follows the bound URL of OPENAI_API_KEY instead of api.openai.com
+    implicit_default = await _bound_adapter(vault, {"provider": "openai_compatible", "model": "gpt-5"})
+    assert implicit_default._effective_base_url() == "https://my-relay.example.com/v1"
+    assert implicit_default._resolve_api_key() == "sk-relay-only-777777"
+
+    # Seat pinned to api.openai.com must NOT receive a key bound to my-relay.example.com
+    pinned_official = await _bound_adapter(
+        vault,
+        {"provider": "openai_compatible", "model": "gpt-5", "base_url": "https://api.openai.com/v1"},
+    )
+    with pytest.raises(ArenaError) as exc:
+        pinned_official._resolve_api_key()
+    assert exc.value.error_code == ErrorCode.ERR_UNAUTHORIZED
+
+    # Keyless local loopback must NOT receive a key bound to a remote relay
+    local_ollama = await _bound_adapter(
+        vault,
+        {"provider": "openai_compatible", "model": "llama3", "base_url": "http://127.0.0.1:11434/v1"},
+    )
+    assert local_ollama._resolve_api_key() == "local-no-key"
+
+    # Model discovery without explicit api_key_ref follows the same rule
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"data": [{"id": "gpt-5"}]})
+
+    res = await discover_provider_models(
+        provider="openai_compatible",
+        key_vault=vault,
+        http_transport=httpx.MockTransport(handler),
+    )
+    assert res["base_url"] == "https://my-relay.example.com/v1"
+    assert [r.url.host for r in seen] == ["my-relay.example.com"]
+
+    with pytest.raises(ArenaError) as exc2:
+        await discover_provider_models(
+            provider="openai_compatible",
+            base_url="https://api.openai.com/v1",
+            key_vault=vault,
+            http_transport=httpx.MockTransport(handler),
+        )
+    assert exc2.value.error_code == ErrorCode.ERR_UNAUTHORIZED
+
+
+async def test_god_token_not_handed_to_8765_when_running_on_8766(tmp_path: Path) -> None:
+    god_token = "gt_port_shift_0123456789abcdef"
+    app = _app(tmp_path, god_token)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8766") as client:
+            other_port = await client.get("/api/v1/bootstrap", headers={"Origin": "http://127.0.0.1:8765"})
+            assert other_port.status_code == 403
+            assert god_token not in other_port.text
+            same_port = await client.get("/api/v1/bootstrap", headers={"Origin": "http://127.0.0.1:8766"})
+            assert same_port.json()["god_token"] == god_token

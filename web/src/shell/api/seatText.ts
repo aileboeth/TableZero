@@ -6,7 +6,7 @@
 // object keys and JSON-looking strings (raw model output shown for debugging).
 
 const EXACT_ID = /^seat_\d+$/;
-const NAME_WITH_ID = /([^\s()（）「」【】，。,:：]{1,24})\s?[（(]\s*(seat_\d+)\s*[)）]/g;
+const PAREN_ID = /[ \t]?[（(]\s*(seat_\d+)\s*[)）]/g;
 const BARE_ID = /\bseat_(\d+)\b/g;
 
 export type SeatNames = Map<string, string>;
@@ -20,15 +20,19 @@ export function humanizeSeatRefs(text: string, names: SeatNames): string {
   const head = text.trimStart()[0];
   if (head === "{" || head === "[") return text;
   return text
-    .replace(NAME_WITH_ID, (whole, name: string, sid: string) => {
+    .replace(PAREN_ID, (whole, sid: string, offset: number, full: string) => {
       const known = names.get(sid);
-      return !known || known === name ? name : whole;
+      // When the text immediately before "(seat_N)" already ends with this seat's display name
+      // (including names with spaces/punctuation like "Grok 2" or after "、" / Chinese prose),
+      // drop the redundant "(seat_N)" suffix completely.
+      if (known && full.slice(0, offset).endsWith(known)) return "";
+      return whole;
     })
     .replace(BARE_ID, (sid, n: string) => names.get(sid) ?? `${n}号`);
 }
 
-// Values under these keys are machine data (ids, tokens, schemas, commands), never prose.
-const MACHINE_KEY = /(token|_ids?$|^id$|schema|command|prompt|powershell|bash|^mcp$|url$)/i;
+// Values under these keys are machine data (ids, tokens, refs, schemas, commands), never prose.
+const MACHINE_KEY = /(token|_ids?$|^id$|schema|command|prompt|powershell|bash|^mcp$|url$|_ref$|key_ref|adapter_config)/i;
 
 /** Deep copy with every prose string humanized (keys, ids and machine fields untouched). */
 export function humanizeDeep<T>(value: T, names: SeatNames): T {
